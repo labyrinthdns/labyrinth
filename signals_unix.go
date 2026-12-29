@@ -3,6 +3,7 @@
 package main
 
 import (
+	"context"
 	"log/slog"
 	"os"
 	"os/signal"
@@ -11,12 +12,20 @@ import (
 	"github.com/labyrinthdns/labyrinth/cache"
 )
 
-func setupUnixSignals(logger *slog.Logger, c *cache.Cache) {
+func setupUnixSignals(ctx context.Context, logger *slog.Logger, c *cache.Cache) {
 	sigCh := make(chan os.Signal, 1)
 	signal.Notify(sigCh, syscall.SIGUSR1, syscall.SIGUSR2, syscall.SIGHUP)
 
 	go func() {
-		for sig := range sigCh {
+		// No signal.Stop on return: it would restore the default action, and a
+		// SIGUSR1 during shutdown would kill the process.
+		for {
+			var sig os.Signal
+			select {
+			case <-ctx.Done():
+				return
+			case sig = <-sigCh:
+			}
 			switch sig {
 			case syscall.SIGUSR1:
 				logger.Info("flushing cache (SIGUSR1)")

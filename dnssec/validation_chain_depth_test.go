@@ -47,7 +47,7 @@ func TestBuildZoneChain_DepthGrowsLinearWithLabels(t *testing.T) {
 // Indeterminate verdict. The "no panic, clean verdict" property is
 // exactly what the cap promises.
 func TestValidateTrustChain_RefusesPathologicalDepth(t *testing.T) {
-	// 200 labels → chain depth 201, well above the cap of 32.
+	// 200 labels → chain depth 201, well above the cap.
 	labels := make([]string, 200)
 	for i := range labels {
 		labels[i] = "x"
@@ -65,10 +65,10 @@ func TestValidateTrustChain_RefusesPathologicalDepth(t *testing.T) {
 // TestValidateTrustChain_DepthCapValueIsSane — guards against a
 // future refactor that drops the cap to a value below any legitimate
 // production zone. Real DNSSEC-signed zones top out around 7 labels;
-// 32 is a comfortable margin. If somebody pushes the cap to 5
+// IPv6 PTR names need a chain of 35. If somebody pushes the cap to 5
 // "to be safe", this test surfaces the regression.
 func TestValidateTrustChain_DepthCapValueIsSane(t *testing.T) {
-	const realisticUpperBound = 16 // No real zone is deeper than this.
+	const realisticUpperBound = 35 // root + ip6 + arpa + 32 nibbles
 	if maxTrustChainDepth < realisticUpperBound {
 		t.Errorf("maxTrustChainDepth = %d is below the realistic-name upper bound of %d", maxTrustChainDepth, realisticUpperBound)
 	}

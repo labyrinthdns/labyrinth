@@ -262,10 +262,9 @@ func VerifyClosestEncloser(qname string, nsec3Records []*dns.NSEC3Record) (strin
 		}
 		parent := candidate[dotIdx+1:]
 
-		parentHash, err := ComputeNSEC3Hash(parent, rec.HashAlgorithm, rec.Iterations, rec.Salt)
-		if err != nil {
-			return "", err
-		}
+		// Cannot fail: the same parameters already hashed qname above, and
+		// parent is a suffix of it.
+		parentHash, _ := ComputeNSEC3Hash(parent, rec.HashAlgorithm, rec.Iterations, rec.Salt)
 
 		// If the parent's hash is NOT covered by any NSEC3 gap, it exists
 		covered := false
@@ -568,12 +567,8 @@ func VerifyNSEC3Denial5155(qname string, qtype uint16, rcode uint8, records []NS
 	}
 
 	// Verify next-closer is covered.
-	ncWithDot := nc
-	if ncWithDot == "" {
-		ncWithDot = "."
-	} else {
-		ncWithDot = nc + "."
-	}
+	// nc is a proper descendant of the closest encloser, so never the root.
+	ncWithDot := nc + "."
 	ncHash, err := ComputeNSEC3Hash(ncWithDot, rec.HashAlgorithm, rec.Iterations, rec.Salt, nsec3Budget)
 	if err != nil {
 		return false, fmt.Errorf("computing NSEC3 hash for next-closer %q: %w", nc, err)

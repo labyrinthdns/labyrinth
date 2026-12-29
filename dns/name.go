@@ -16,6 +16,7 @@ const (
 func DecodeName(msg []byte, offset int) (string, int, error) {
 	var (
 		name         []byte
+		wireLen      = 1 // root terminator
 		jumped       bool
 		consumedEnd  int
 		pointerDepth int
@@ -78,10 +79,22 @@ func DecodeName(msg []byte, offset int) (string, int, error) {
 		if len(name) > 0 {
 			name = append(name, '.')
 		}
-		name = append(name, msg[offset:offset+length]...)
+		// A label may legally contain '.' or '\' octets. Escape them
+		// (RFC 1035 §5.1) so the presentation name keeps its label
+		// boundaries and re-encodes to the same wire name; unescaped, "a.b"
+		// as one label would come back as two, and a leading '.' would
+		// re-encode as an empty label that truncates the name mid-wire.
+		for _, c := range msg[offset : offset+length] {
+			if c == '.' || c == '\\' {
+				name = append(name, '\\')
+			}
+			name = append(name, c)
+		}
 		offset += length
 
-		if len(name) > maxNameLength {
+		// RFC 1035 §3.1: 255 octets on the wire.
+		wireLen += 1 + length
+		if wireLen > maxNameLength {
 			return "", 0, errNameTooLong
 		}
 	}
@@ -98,8 +111,12 @@ func EncodeName(w *wireWriter, name string) error {
 	if name == "" || name == "." {
 		return w.writeBytes([]byte{0x00})
 	}
+	labels, err := splitLabels(name)
+	if err != nil {
+		return err
+	}
 	// Compression does not change the limit on the expanded name.
-	if len(strings.TrimSuffix(name, "."))+2 > maxNameLength {
+	if wireNameLength(labels) > maxNameLength {
 		return errNameTooLong
 	}
 
@@ -120,12 +137,9 @@ func EncodeName(w *wireWriter, name string) error {
 		return w.writeUint16(pointer)
 	}
 
-	labels := splitLabels(name)
-
 	for i := 0; i < len(labels); i++ {
 		// Check if remaining suffix was previously written (case-insensitively).
-		suffix := joinLabels(labels[i:])
-		key := strings.ToLower(suffix)
+		key := strings.ToLower(joinLabels(labels[i:]))
 		if offset, ok := w.compressed[key]; ok && offset < 0x3FFF {
 			pointer := uint16(0xC000) | uint16(offset)
 			return w.writeUint16(pointer)
@@ -164,7 +178,10 @@ func EncodeNameToBytes(name string) ([]byte, error) {
 	if name == "" || name == "." {
 		return []byte{0x00}, nil
 	}
-	labels := splitLabels(name)
+	labels, err := splitLabels(name)
+	if err != nil {
+		return nil, err
+	}
 	out := make([]byte, 0, len(name)+2)
 	total := 1 // root terminator
 	for _, label := range labels {
@@ -182,14 +199,77 @@ func EncodeNameToBytes(name string) ([]byte, error) {
 	return out, nil
 }
 
-func splitLabels(name string) []string {
-	name = strings.TrimSuffix(name, ".")
-	if name == "" {
-		return nil
+// splitLabels splits a presentation-format name into its raw labels,
+// honouring the "\." and "\\" escapes DecodeName produces. An empty label
+// (as in "a..b" or ".a") cannot be encoded — the zero length octet would end
+// the name early — and is rejected.
+func splitLabels(name string) ([]string, error) {
+	if strings.HasSuffix(name, ".") && !strings.HasSuffix(name, "\\.") ||
+		strings.HasSuffix(name, "\\\\.") {
+		name = name[:len(name)-1]
 	}
-	return strings.Split(name, ".")
+	if name == "" {
+		return nil, nil
+	}
+	if !strings.ContainsRune(name, '\\') {
+		labels := strings.Split(name, ".")
+		for _, l := range labels {
+			if l == "" {
+				return nil, errEmptyLabel
+			}
+		}
+		return labels, nil
+	}
+	var (
+		labels []string
+		cur    []byte
+	)
+	for i := 0; i < len(name); i++ {
+		switch c := name[i]; {
+		case c == '\\' && i+1 < len(name):
+			i++
+			cur = append(cur, name[i])
+		case c == '\\':
+			return nil, errBadEscape
+		case c == '.':
+			if len(cur) == 0 {
+				return nil, errEmptyLabel
+			}
+			labels = append(labels, string(cur))
+			cur = cur[:0]
+		default:
+			cur = append(cur, c)
+		}
+	}
+	if len(cur) == 0 {
+		return nil, errEmptyLabel
+	}
+	return append(labels, string(cur)), nil
 }
 
+// joinLabels is the inverse of splitLabels; it is only used to build
+// compression-dictionary keys, which need to be unique per label sequence.
 func joinLabels(labels []string) string {
-	return strings.Join(labels, ".")
+	var sb strings.Builder
+	for i, l := range labels {
+		if i > 0 {
+			sb.WriteByte('.')
+		}
+		for j := 0; j < len(l); j++ {
+			if l[j] == '.' || l[j] == '\\' {
+				sb.WriteByte('\\')
+			}
+			sb.WriteByte(l[j])
+		}
+	}
+	return sb.String()
+}
+
+// wireNameLength is the uncompressed wire length of a label sequence.
+func wireNameLength(labels []string) int {
+	n := 1
+	for _, l := range labels {
+		n += 1 + len(l)
+	}
+	return n
 }

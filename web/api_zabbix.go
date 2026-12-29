@@ -135,6 +135,8 @@ func resolveZabbixKey(key string, m *metrics.Metrics, c *cache.Cache) (string, e
 // attacker can force by opening many concurrent connections.
 const maxZabbixConcurrentConns = 100
 
+const zabbixAcceptRetryDelay = 100 * time.Millisecond
+
 // StartZabbixAgent starts a TCP listener implementing the Zabbix agent protocol (ZBXD header).
 func StartZabbixAgent(ctx context.Context, addr string, m *metrics.Metrics, c *cache.Cache, logger *slog.Logger) error {
 	ln, err := net.Listen("tcp", addr)
@@ -143,7 +145,10 @@ func StartZabbixAgent(ctx context.Context, addr string, m *metrics.Metrics, c *c
 	}
 
 	logger.Info("zabbix agent starting", "addr", addr)
+	return serveZabbixAgent(ctx, ln, m, c, logger)
+}
 
+func serveZabbixAgent(ctx context.Context, ln net.Listener, m *metrics.Metrics, c *cache.Cache, logger *slog.Logger) error {
 	go func() {
 		<-ctx.Done()
 		ln.Close()
@@ -159,13 +164,14 @@ func StartZabbixAgent(ctx context.Context, addr string, m *metrics.Metrics, c *c
 	for {
 		conn, err := ln.Accept()
 		if err != nil {
-			select {
-			case <-ctx.Done():
+			if ctx.Err() != nil {
 				return nil
-			default:
-				logger.Error("zabbix agent accept error", "error", err)
-				continue
 			}
+			// Out of file descriptors, usually: the pause keeps a failure
+			// that persists from spinning and flooding the log.
+			logger.Error("zabbix agent accept error", "error", err)
+			time.Sleep(zabbixAcceptRetryDelay)
+			continue
 		}
 		sem <- struct{}{}
 		go func(c2 net.Conn) {

@@ -252,8 +252,8 @@ func TestEncodeNameDotSuffix(t *testing.T) {
 
 func TestSplitLabelsDot(t *testing.T) {
 	// splitLabels(".") should return nil because TrimSuffix(., .) = "" and split of "" is nil
-	result := splitLabels(".")
-	if result != nil {
+	result, err := splitLabels(".")
+	if result != nil || err != nil {
 		t.Errorf("splitLabels(\".\") should return nil, got %v", result)
 	}
 }

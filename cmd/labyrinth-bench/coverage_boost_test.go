@@ -184,7 +184,7 @@ func TestCmdRunQuickServe(t *testing.T) {
 		err := cmdQuick([]string{
 			"-target", "127.0.0.1",
 			"-qps", "20",
-			"-duration", "50ms",
+			"-duration", "1200ms",
 			"-workers", "1",
 			"-domains", "builtin",
 			"-types", "A",
@@ -194,7 +194,7 @@ func TestCmdRunQuickServe(t *testing.T) {
 			t.Fatalf("cmdQuick: %v", err)
 		}
 	})
-	if !strings.Contains(quickOut, "Quick Mode") {
+	if !strings.Contains(quickOut, "Quick Mode") || !strings.Contains(quickOut, "queries=") {
 		t.Fatalf("expected quick mode output, got: %q", quickOut)
 	}
 

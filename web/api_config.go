@@ -440,12 +440,7 @@ func (s *AdminServer) configFilePath() string {
 }
 
 func writeFileAtomically(path string, data []byte) error {
-	dir := filepath.Dir(path)
-	if dir == "" {
-		dir = "."
-	}
-
-	tmp, err := configCreateTemp(dir, ".labyrinth-config-*.tmp")
+	tmp, err := configCreateTemp(filepath.Dir(path), ".labyrinth-config-*.tmp")
 	if err != nil {
 		return fmt.Errorf("create temp file: %w", err)
 	}

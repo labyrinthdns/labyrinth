@@ -23,6 +23,8 @@ import (
 // Helpers
 // ---------------------------------------------------------------------------
 
+func newTextLogger(w io.Writer) *slog.Logger { return slog.New(slog.NewTextHandler(w, nil)) }
+
 func discardLogger() *slog.Logger {
 	return slog.New(slog.NewTextHandler(io.Discard, nil))
 }

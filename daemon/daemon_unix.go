@@ -12,6 +12,14 @@ import (
 
 const daemonEnvKey = "_LABYRINTH_DAEMON"
 
+// Indirections so tests can exercise the parent side of Daemonize and the
+// non-Linux identification fallback without forking the test binary.
+var (
+	osExecutable   = os.Executable
+	execCommand    = exec.Command
+	procCommFormat = "/proc/%d/comm"
+)
+
 // Signal0 returns syscall signal 0 for process existence check.
 func Signal0() os.Signal {
 	return syscall.Signal(0)
@@ -32,12 +40,12 @@ func Daemonize(pidFile string) (bool, error) {
 	}
 
 	// Re-exec self with daemon env var set
-	executable, err := os.Executable()
+	executable, err := osExecutable()
 	if err != nil {
 		return false, fmt.Errorf("get executable: %w", err)
 	}
 
-	cmd := exec.Command(executable, os.Args[1:]...)
+	cmd := execCommand(executable, os.Args[1:]...)
 	cmd.Env = append(os.Environ(), daemonEnvKey+"=1")
 	cmd.Stdin = nil
 	cmd.Stdout = nil
@@ -74,11 +82,7 @@ func StopDaemon(pidFile string) error {
 		return fmt.Errorf("refusing to signal PID %d: %w", pid, err)
 	}
 
-	process, err := os.FindProcess(pid)
-	if err != nil {
-		return fmt.Errorf("find process %d: %w", pid, err)
-	}
-
+	process, _ := os.FindProcess(pid) // never fails on Unix
 	if err := process.Signal(syscall.SIGTERM); err != nil {
 		return fmt.Errorf("send SIGTERM to %d: %w", pid, err)
 	}
@@ -96,7 +100,7 @@ func verifyPIDIsLabyrinth(pid int) error {
 		return fmt.Errorf("invalid PID")
 	}
 	// Linux fast path
-	if data, err := os.ReadFile(fmt.Sprintf("/proc/%d/comm", pid)); err == nil {
+	if data, err := os.ReadFile(fmt.Sprintf(procCommFormat, pid)); err == nil {
 		name := strings.TrimSpace(string(data))
 		if !strings.Contains(strings.ToLower(name), "labyrinth") {
 			return fmt.Errorf("PID belongs to %q, not labyrinth", name)
@@ -105,11 +109,7 @@ func verifyPIDIsLabyrinth(pid int) error {
 	}
 	// Other Unix: at least confirm liveness — can't identify the process
 	// reliably without /proc, but `kill -0` rejects non-existent PIDs.
-	process, err := os.FindProcess(pid)
-	if err != nil {
-		return fmt.Errorf("find process: %w", err)
-	}
-	if err := process.Signal(syscall.Signal(0)); err != nil {
+	if !IsRunning(pid) {
 		return fmt.Errorf("process not running")
 	}
 	return nil

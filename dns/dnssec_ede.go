@@ -31,6 +31,10 @@ func BogusReasonToEDE(reason string) (uint16, string) {
 		return EDECodeDNSKEYMissing, "no DNSKEY matches the DS or RRSIG key tag"
 	case "rrsigs-missing":
 		return EDECodeRRSIGsMissing, "answer in signed zone has no RRSIG"
+	case "chain-unavailable":
+		return EDECodeDNSSECIndeterminate, "DS/DNSKEY lookup failed for an answer without usable signatures"
+	case "nsec3-iterations":
+		return EDECodeUnsupportedNSEC3IterationsValue, "NSEC3 iteration count above the supported maximum"
 	case "unsupported-dnskey-algo":
 		return EDECodeUnsupportedDNSKEYAlgo, "no supported DNSKEY algorithm"
 	case "unsupported-ds-digest":

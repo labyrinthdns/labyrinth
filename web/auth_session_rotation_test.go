@@ -43,10 +43,7 @@ func assertAuthCookieAttributes(t *testing.T, cookie *http.Cookie, maxAge int) {
 func TestHandleChangePasswordSetsReplacementCookieForRotatedSecret(t *testing.T) {
 	srv, password := testAdminServerWithAuth(t)
 	oldSecret := append([]byte(nil), (*srv.jwtSecret.Load())...)
-	oldToken, err := generateJWT("admin", oldSecret)
-	if err != nil {
-		t.Fatalf("generate old JWT: %v", err)
-	}
+	oldToken := generateJWT("admin", oldSecret)
 
 	cfgPath := t.TempDir() + "/labyrinth.yaml"
 	cfgContent := "web:\n  auth:\n    username: admin\n    password_hash: " + srv.config.Load().Web.Auth.PasswordHash + "\n"
@@ -114,10 +111,7 @@ func TestHandleLogoutRevokesOnlyVerifiedJWT(t *testing.T) {
 	t.Run("valid token is revoked", func(t *testing.T) {
 		srv, _ := testAdminServerWithAuth(t)
 		secret := *srv.jwtSecret.Load()
-		token, err := generateJWT("admin", secret)
-		if err != nil {
-			t.Fatalf("generate JWT: %v", err)
-		}
+		token := generateJWT("admin", secret)
 		payload, err := validateJWTPayload(token, secret, nil)
 		if err != nil {
 			t.Fatalf("validate generated JWT: %v", err)

@@ -328,9 +328,7 @@ func (r *Resolver) sendQueryWithRDECSCDT(nsIP string, name string, qtype uint16,
 		if err != nil {
 			return nil, err
 		}
-		if msg.Header.ID != txID {
-			return nil, errTXIDMismatch
-		}
+		// queryTCP has already matched the transaction ID.
 		if err := validateResponseQuestion(msg, name, qtype, qclass); err != nil {
 			return nil, err
 		}

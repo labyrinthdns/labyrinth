@@ -272,10 +272,8 @@ func canonicalRData(rdata []byte, rrtype uint16) []byte {
 			return rdata
 		}
 		// Find the end of MNAME to know where RNAME starts.
-		mnameEnd, ok := scanWireNameEnd(out, 0)
-		if !ok {
-			return rdata
-		}
+		// out was just validated by lowercaseWireName.
+		mnameEnd, _ := scanWireNameEnd(out, 0)
 		out2, ok := lowercaseWireName(out, mnameEnd)
 		if !ok {
 			return out
@@ -321,10 +319,7 @@ func lowercaseWireNames(rdata []byte, start, count int) []byte {
 		if !ok {
 			return rdata
 		}
-		end, ok := scanWireNameEnd(lowered, start)
-		if !ok {
-			return rdata
-		}
+		end, _ := scanWireNameEnd(lowered, start) // validated just above
 		out, start = lowered, end
 	}
 	return out

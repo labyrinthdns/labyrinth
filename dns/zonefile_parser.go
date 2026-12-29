@@ -132,12 +132,19 @@ type zoneParser struct {
 func (p *zoneParser) parseFile() ([]ResourceRecord, error) {
 	var records []ResourceRecord
 	var pending []string // collector for parenthesised continuation
+	startLine := 0       // line number of pending[0]
 
 	flush := func() error {
 		if len(pending) == 0 {
 			return nil
 		}
+		// Report errors against the line the record started on: a
+		// record is only parsed once the *next* line has been read, so
+		// p.lineNum is one past it (or further, after a paren block).
+		cur := p.lineNum
+		p.lineNum = startLine
 		rec, err := p.parseRecord(pending)
+		p.lineNum = cur
 		if err != nil {
 			return err
 		}
@@ -187,6 +194,7 @@ func (p *zoneParser) parseFile() ([]ResourceRecord, error) {
 		}
 
 		pending = []string{stripped}
+		startLine = p.lineNum
 		// Track paren depth so the next-line continuation check knows
 		// whether the parenthesised block is open. The count is a net
 		// figure (open minus close) seen since the record started.
@@ -228,7 +236,9 @@ func stripComment(line string) string {
 			}
 		}
 	}
-	return strings.TrimRight(line, " \r")
+	// Tabs too: a whitespace-only line is blank (RFC 1035 §5.1), and one
+	// left as "\t" was parsed as an owner-inheriting record with no fields.
+	return strings.TrimRight(line, " \t\r")
 }
 
 // parenDelta returns the net "(" minus ")" in line, ignoring any that fall
@@ -290,10 +300,7 @@ func (p *zoneParser) isContinuation(line string) bool {
 // are rejected with a clear error because the parser is round-trip-
 // only.
 func (p *zoneParser) applyDirective(line string) error {
-	fields := strings.Fields(line)
-	if len(fields) == 0 {
-		return nil
-	}
+	fields := strings.Fields(line) // non-empty: line starts with '$'
 	switch fields[0] {
 	case "$TTL":
 		if len(fields) < 2 {
@@ -304,6 +311,11 @@ func (p *zoneParser) applyDirective(line string) error {
 			return fmt.Errorf("line %d: $TTL: %w", p.lineNum, err)
 		}
 		p.ttl = ttl
+		// A new $TTL is the default for the records that follow it
+		// (RFC 2308 §4). Without this reset a mid-file $TTL had no
+		// effect: every later TTL-less record kept inheriting the TTL of
+		// the record before the directive.
+		p.currentTTLSet = false
 	case "$ORIGIN":
 		if len(fields) < 2 {
 			return fmt.Errorf("line %d: $ORIGIN requires a name", p.lineNum)
@@ -366,13 +378,11 @@ func (p *zoneParser) parseRecord(lines []string) (ResourceRecord, error) {
 		idx++
 	}
 	class := ClassIN
-	if idx < len(fields) && isClass(fields[idx]) {
-		c, err := parseClassField(fields[idx])
-		if err != nil {
-			return ResourceRecord{}, fmt.Errorf("line %d: class: %w", p.lineNum, err)
+	if idx < len(fields) {
+		if c, ok := parseClass(fields[idx]); ok {
+			class = c
+			idx++
 		}
-		class = c
-		idx++
 	}
 	p.currentTTL = ttl
 	p.currentTTLSet = true
@@ -418,13 +428,16 @@ func (p *zoneParser) parseRecord(lines []string) (ResourceRecord, error) {
 func splitOwner(line string) (owner, rest string, ok bool) {
 	// Owner column ends at the first whitespace, unless the line begins
 	// with a parenthesised token (no owner).
-	if line == "" {
-		return "", "", false
+	// RFC 1035 §5.1: a line that starts with whitespace has a blank
+	// owner column and inherits the previous record's owner. Continuation
+	// lines of an open paren block were already routed away by
+	// isContinuation, so a leading blank here is always an inherited
+	// owner. (collapseSpaces keeps one leading space, so this is still
+	// visible.) Treating it as an empty owner used to resolve it to
+	// $ORIGIN, silently moving the record to the apex.
+	if line == "" || line[0] == ' ' || line[0] == '\t' {
+		return "", line, false
 	}
-	// RFC 1035 §5: an owner column may be empty if the line starts with
-	// whitespace; we already routed that to isContinuation. So if we
-	// are here, the line starts with a non-whitespace character: that
-	// is the owner.
 	end := 0
 	for end < len(line) && line[end] != ' ' && line[end] != '\t' {
 		end++
@@ -548,13 +561,34 @@ func isNumber(s string) bool {
 	return true
 }
 
-// isClass reports whether a token is a DNS class mnemonic.
-func isClass(s string) bool {
+// parseClass recognises a class field: a mnemonic, or the RFC 3597 §5
+// generic CLASS<n> form that FormatZone emits for any class without one.
+func parseClass(s string) (uint16, bool) {
 	switch s {
-	case "IN", "CH", "HS", "CLASS1", "CLASS2", "CLASS3", "CLASS4", "NONE", "ANY":
-		return true
+	case "IN":
+		return ClassIN, true
+	case "CH":
+		return 3, true
+	case "HS":
+		return 4, true
+	case "NONE":
+		return 254, true
+	case "ANY":
+		return 255, true
 	}
-	return false
+	return genericClass(s)
+}
+
+// genericClass parses the RFC 3597 §5 "CLASS<n>" form.
+func genericClass(s string) (uint16, bool) {
+	if !strings.HasPrefix(s, "CLASS") || len(s) == len("CLASS") {
+		return 0, false
+	}
+	v, err := strconv.ParseUint(s[len("CLASS"):], 10, 16)
+	if err != nil {
+		return 0, false
+	}
+	return uint16(v), true
 }
 
 // parseTTLField parses a TTL value, optionally suffixed with `m` (minutes),
@@ -587,28 +621,6 @@ func parseTTLField(s string) (uint32, error) {
 		return 0, err
 	}
 	return uint32(v) * multiplier, nil
-}
-
-// parseClassField maps a class mnemonic to its numeric value.
-func parseClassField(s string) (uint16, error) {
-	switch s {
-	case "IN":
-		return ClassIN, nil
-	case "CH":
-		return 3, nil
-	case "HS":
-		return 4, nil
-	case "NONE":
-		return 254, nil
-	case "ANY":
-		return 255, nil
-	}
-	// Numeric form.
-	v, err := strconv.ParseUint(s, 10, 16)
-	if err != nil {
-		return 0, fmt.Errorf("unknown class %q", s)
-	}
-	return uint16(v), nil
 }
 
 // parseTypeField maps a type mnemonic (or `TYPE<n>`) to the numeric
@@ -691,9 +703,13 @@ func parseRDataSOA(fields []string) ([]byte, error) {
 		}
 		timerVals[i] = uint32(v)
 	}
-	out := []byte{}
-	out = appendName(out, mname)
-	out = appendName(out, rname)
+	out, err := appendName(nil, mname)
+	if err != nil {
+		return nil, fmt.Errorf("SOA mname: %w", err)
+	}
+	if out, err = appendName(out, rname); err != nil {
+		return nil, fmt.Errorf("SOA rname: %w", err)
+	}
 	for _, v := range timerVals {
 		out = append(out, byte(v>>24), byte(v>>16), byte(v>>8), byte(v))
 	}
@@ -707,7 +723,7 @@ func parseRDataSingleName(fields []string) ([]byte, error) {
 		return nil, fmt.Errorf("single-name type requires exactly 1 field, got %d", len(fields))
 	}
 	name := strings.TrimSuffix(fields[0], ".")
-	return appendName(nil, name), nil
+	return appendName(nil, name)
 }
 
 func parseRDataA(s string) ([]byte, error) {
@@ -734,9 +750,7 @@ func parseRDataMX(fields []string) ([]byte, error) {
 	if err != nil {
 		return nil, fmt.Errorf("MX preference: %w", err)
 	}
-	out := []byte{byte(pref >> 8), byte(pref)}
-	out = appendName(out, strings.TrimSuffix(fields[1], "."))
-	return out, nil
+	return appendName([]byte{byte(pref >> 8), byte(pref)}, strings.TrimSuffix(fields[1], "."))
 }
 
 func parseRDataSRV(fields []string) ([]byte, error) {
@@ -760,8 +774,7 @@ func parseRDataSRV(fields []string) ([]byte, error) {
 		byte(weight >> 8), byte(weight),
 		byte(port >> 8), byte(port),
 	}
-	out = appendName(out, strings.TrimSuffix(fields[3], "."))
-	return out, nil
+	return appendName(out, strings.TrimSuffix(fields[3], "."))
 }
 
 // parseRDataTXT consumes one or more quoted strings. The fields list has
@@ -865,16 +878,16 @@ func parseRDataGeneric(fields []string) ([]byte, error) {
 // appendName concatenates a wire-format name to a byte slice. Encoded
 // out-of-place because the parser needs to build RDATA byte-for-byte
 // the same way the wire-format parsers consume it.
-func appendName(dst []byte, name string) []byte {
+//
+// An over-long label or name is an ordinary parse error: the zone text is
+// operator input, and this used to panic, taking the whole process down on
+// a typo in a zone file. The caller adds the line number.
+func appendName(dst []byte, name string) ([]byte, error) {
 	encoded, err := EncodeNameToBytes(name)
 	if err != nil {
-		// EncodeNameToBytes only rejects labels that are too long or
-		// contain invalid characters. We surface a panic-equivalent
-		// here because the parser cannot return a useful error from
-		// this helper (it has no line context).
-		panic(fmt.Errorf("appendName %q: %w", name, err))
+		return nil, fmt.Errorf("name %q: %w", name, err)
 	}
-	return append(dst, encoded...)
+	return append(dst, encoded...), nil
 }
 
 // parseIPv4 parses a dotted-decimal IPv4 address without importing the
@@ -1047,18 +1060,14 @@ func splitIPv6Groups(s string) ([]uint16, bool) {
 // the values are the numeric types.
 func nameToType(s string) (uint16, bool) {
 	// Reuse the same dictionary the writer uses. We rebuild it once.
-	mnemonic, ok := typeMnemonic()
-	if !ok {
-		return 0, false
-	}
-	v, ok := mnemonic[strings.ToUpper(s)]
+	v, ok := typeMnemonic()[strings.ToUpper(s)]
 	return v, ok
 }
 
 // typeMnemonic returns a map from IANA mnemonic to numeric type. The
 // underlying constants in dns/types.go are not exposed as a map, so we
 // build one lazily.
-func typeMnemonic() (map[string]uint16, bool) {
+func typeMnemonic() map[string]uint16 {
 	// A static registry would be cheaper; this is the smallest version
 	// that covers the types the writer knows about plus the common
 	// DNSSEC types. Numbers are stable (IANA-allocated).
@@ -1113,7 +1122,7 @@ func typeMnemonic() (map[string]uint16, bool) {
 		"URI":        256,
 		"CAA":        257,
 		"RESINFO":    261,
-	}, true
+	}
 }
 
 // ReadZone reads a BIND master-file from an io.Reader and returns the

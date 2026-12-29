@@ -58,6 +58,7 @@ func TestValidateResponse_NilResponse(t *testing.T) {
 func TestValidateResponse_EmptyAnswers(t *testing.T) {
 	mq := &mockQuerier{responses: make(map[string]*dns.Message)}
 	v := NewValidator(mq, nil)
+	v.storeInsecureZone(".", nil) // the tree is provably unsigned
 
 	resp := &dns.Message{
 		Answers: []dns.ResourceRecord{},
@@ -72,6 +73,7 @@ func TestValidateResponse_EmptyAnswers(t *testing.T) {
 func TestValidateResponse_NoRRSIG(t *testing.T) {
 	mq := &mockQuerier{responses: make(map[string]*dns.Message)}
 	v := NewValidator(mq, nil)
+	v.storeInsecureZone(".", nil) // the tree is provably unsigned
 
 	resp := &dns.Message{
 		Answers: []dns.ResourceRecord{
@@ -225,6 +227,7 @@ func TestFilterRRSet(t *testing.T) {
 func TestValidateResponse_WithMalformedRRSIG(t *testing.T) {
 	mq := &mockQuerier{responses: make(map[string]*dns.Message)}
 	v := NewValidator(mq, nil)
+	v.storeInsecureZone(".", nil) // the tree is provably unsigned
 
 	// Create a response with a malformed RRSIG (RDATA too short to parse).
 	resp := &dns.Message{

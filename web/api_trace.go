@@ -246,7 +246,7 @@ func (s *AdminServer) handleDiagnosticsTrace(w http.ResponseWriter, r *http.Requ
 	writeMsg := func(m traceServerMsg) {
 		writeMu.Lock()
 		defer writeMu.Unlock()
-		writeTraceMsg(rootCtx, conn, m)
+		_ = writeWSJSON(rootCtx, conn, m)
 	}
 
 	// Joining the canceled generation is what enforces one resolver trace per
@@ -317,7 +317,7 @@ func (s *AdminServer) handleDiagnosticsTrace(w http.ResponseWriter, r *http.Requ
 					limiter.release()
 					session.finish(run)
 				}()
-				runTraceLocked(traceCtx, conn, writeMu, s.resolver, name, startType, startMsg)
+				runTraceLocked(traceCtx, rootCtx, conn, writeMu, s.resolver, name, startType, startMsg)
 			}()
 
 		default:
@@ -331,8 +331,14 @@ func (s *AdminServer) handleDiagnosticsTrace(w http.ResponseWriter, r *http.Requ
 // writeMu so the handler goroutine (writing "busy" / "error" replies to other
 // client messages) can't interleave with this goroutine on the same socket.
 // Returns when the trace ends or ctx is cancelled.
+//
+// Frames are written under writeCtx (the socket's lifetime), not ctx (the
+// trace's lifetime): when a trace is cancelled ctx is already done, and
+// writing the terminal "cancelled" result under it would fail before the
+// frame reached the client, leaving the UI waiting for a result forever.
 func runTraceLocked(
 	ctx context.Context,
+	writeCtx context.Context,
 	conn *websocket.Conn,
 	writeMu *sync.Mutex,
 	r *resolver.Resolver,
@@ -343,7 +349,7 @@ func runTraceLocked(
 	write := func(m traceServerMsg) {
 		writeMu.Lock()
 		defer writeMu.Unlock()
-		writeTraceMsg(ctx, conn, m)
+		_ = writeWSJSON(writeCtx, conn, m)
 	}
 
 	events := make(chan resolver.TraceEvent)
@@ -363,45 +369,18 @@ func runTraceLocked(
 	}()
 
 	start := time.Now()
-	for {
-		select {
-		case ev, ok := <-events:
-			if !ok {
-				events = nil
-				continue
-			}
-			localEv := ev
-			write(traceServerMsg{Kind: "event", Event: &localEv})
-
-		case res := <-resCh:
-			// Drain remaining events if any survive close. If the close was
-			// already observed above, events is nil and ranging it would block
-			// forever, leaking the session and its global limiter slot.
-			if events != nil {
-				for ev := range events {
-					localEv := ev
-					write(traceServerMsg{Kind: "event", Event: &localEv})
-				}
-			}
-			payload := buildResultPayload(name, qtype, res.result, res.err, time.Since(start).Milliseconds())
-			write(traceServerMsg{Kind: "result", Result: &payload})
-			return
-
-		case <-ctx.Done():
-			// Join the resolver call instead of abandoning it after a grace
-			// period. Releasing the session/global slot before Trace returns would
-			// make the limit cosmetic and allow a replacement generation to overlap
-			// the canceled one. Resolver I/O is context-bound, so cancellation
-			// drives this receive to completion.
-			res := <-resCh
-			payload := buildResultPayload(name, qtype, res.result, res.err, time.Since(start).Milliseconds())
-			if payload.Error == "" {
-				payload.Error = "cancelled"
-			}
-			write(traceServerMsg{Kind: "result", Result: &payload})
-			return
-		}
+	// Trace closes events when it returns, and resolver I/O is bound to ctx, so
+	// a cancelled trace ends this loop too. Waiting for it, instead of leaving
+	// it behind, keeps the session/global slot taken until it has really ended.
+	for ev := range events {
+		write(traceServerMsg{Kind: "event", Event: &ev})
 	}
+	res := <-resCh
+	payload := buildResultPayload(name, qtype, res.result, res.err, time.Since(start).Milliseconds())
+	if ctx.Err() != nil && payload.Error == "" {
+		payload.Error = "cancelled"
+	}
+	write(traceServerMsg{Kind: "result", Result: &payload})
 }
 
 func buildResultPayload(name string, qtype uint16, result *resolver.ResolveResult, err error, elapsedMs int64) traceResultPayload {
@@ -429,14 +408,4 @@ func buildResultPayload(name string, qtype uint16, result *resolver.ResolveResul
 		payload.Authority = append(payload.Authority, formatRR(rr))
 	}
 	return payload
-}
-
-func writeTraceMsg(ctx context.Context, conn *websocket.Conn, msg traceServerMsg) {
-	data, err := json.Marshal(msg)
-	if err != nil {
-		return
-	}
-	writeCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
-	defer cancel()
-	_ = conn.Write(writeCtx, websocket.MessageText, data)
 }

@@ -71,18 +71,3 @@ func RemovePID(path string) error {
 	}
 	return os.Remove(path)
 }
-
-// IsRunning checks if a process with the given PID is still running.
-func IsRunning(pid int) bool {
-	process, err := os.FindProcess(pid)
-	if err != nil {
-		return false
-	}
-	sig := Signal0()
-	if sig == nil {
-		// Windows: FindProcess succeeded means process likely exists
-		return true
-	}
-	err = process.Signal(sig)
-	return err == nil
-}

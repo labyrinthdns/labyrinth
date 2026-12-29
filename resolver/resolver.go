@@ -6,8 +6,10 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"maps"
 	"math/rand/v2"
 	"net"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -184,6 +186,10 @@ type Resolver struct {
 	// and authoritative NXDOMAIN/NODATA stay in the normal answer
 	// cache because they carry their own authenticated denial proof.
 	failureCache *failureCache
+	// bogusRetries remembers names whose Bogus verdict survived asking other
+	// servers, so a zone that is really broken does not cost the retries on
+	// every query (see retryBogus).
+	bogusRetries *failureCache
 	// errorReporter drives RFC 9567 outbound error reporting, or is nil
 	// when the operator has not opted in (the default). Behind an
 	// atomic.Pointer because SetErrorReporting is reachable from the
@@ -235,15 +241,11 @@ func NewResolver(c *cache.Cache, cfg ResolverConfig, m *metrics.Metrics, logger 
 		tcpPool:     newTCPConnPool(),
 	}
 	// Stable per-resolver outbound client cookie (RFC 7873 §5.4). We
-	// generate 8 random bytes from the OS RNG; on rare RNG failure we
-	// silently disable the option rather than fall back to a constant
-	// (a constant cookie defeats the off-path-spoofing protection).
+	// generate 8 random bytes from the OS RNG, which never returns an error
+	// (crypto/rand aborts the program instead, since Go 1.24).
 	cookie := make([]byte, 8)
-	if _, err := cryptorand.Read(cookie); err == nil {
-		r.outboundClientCookie = cookie
-	} else if logger != nil {
-		logger.Warn("outbound DNS cookie disabled: RNG failure", "error", err)
-	}
+	cryptorand.Read(cookie)
+	r.outboundClientCookie = cookie
 	// Per-upstream server-cookie cache (RFC 7873 §5.3). Capacity 1024
 	// is the typical authoritative-IP footprint a recursive resolver
 	// touches in a busy hour; ttl 1h matches the cookie validity window
@@ -262,6 +264,7 @@ func NewResolver(c *cache.Cache, cfg ResolverConfig, m *metrics.Metrics, logger 
 		failMax = failureCacheMaxTTL
 	}
 	r.failureCache = newFailureCacheBackoff(4096, failMin, failMax)
+	r.bogusRetries = newFailureCacheBackoff(4096, bogusRetryPause, bogusRetryPause)
 	// EDNS-intolerant upstreams. 15 minutes lets a server that fixes its
 	// EDNS handling get EDNS (and DNSSEC) back without a restart.
 	r.noEDNSServers = newNoEDNSCache(1024, 15*time.Minute)
@@ -327,13 +330,16 @@ func (r *Resolver) PrimeRootHints() error {
 // legitimate operator setting and just above the panic threshold.
 const MinRootRefreshInterval = time.Minute
 
+// rootRefreshFloor is MinRootRefreshInterval outside tests.
+var rootRefreshFloor = MinRootRefreshInterval
+
 // StartRootRefresh runs a background goroutine that re-primes root hints
 // at the given interval (RFC 8109). Call this after the initial PrimeRootHints.
 // Floors interval at MinRootRefreshInterval so a bad config never crashes the
 // refresher.
 func (r *Resolver) StartRootRefresh(ctx context.Context, interval time.Duration) {
-	if interval < MinRootRefreshInterval {
-		interval = MinRootRefreshInterval
+	if interval < rootRefreshFloor {
+		interval = rootRefreshFloor
 	}
 	ticker := time.NewTicker(interval)
 	defer ticker.Stop()
@@ -356,7 +362,12 @@ func (r *Resolver) StartRootRefresh(ctx context.Context, interval time.Duration)
 // EnableDNSSEC creates the DNSSEC validator, allowing the resolver to
 // validate signed responses. Call this after PrimeRootHints.
 func (r *Resolver) EnableDNSSEC(logger *slog.Logger) {
-	r.dnssecValidator.Store(dnssec.NewValidator(r, logger))
+	v := dnssec.NewValidator(r, logger)
+	v.SetOperatorZones(func(name string) bool {
+		fz := r.forwardTable.Match(name)
+		return fz != nil && fz.Name != "" // a root stub is still the public tree
+	})
+	r.dnssecValidator.Store(v)
 }
 
 // SetDNSSECAllowSHA1 toggles acceptance of weak SHA1-based DNSSEC primitives
@@ -417,7 +428,14 @@ func (r *Resolver) DNS64Prefix() (net.IPNet, bool) {
 // verification on the records this method returns, which is the only
 // correctness guarantee that matters.
 func (r *Resolver) QueryDNSSEC(name string, qtype uint16, qclass uint16) (*dns.Message, error) {
+	return r.queryDNSSEC(name, qtype, qclass, nil)
+}
+
+// queryDNSSEC is QueryDNSSEC that, given a non-nil avoid set, asks none of those
+// servers and ignores cached records below the TLD, which may come from them.
+func (r *Resolver) queryDNSSEC(name string, qtype uint16, qclass uint16, avoid map[string]struct{}) (*dns.Message, error) {
 	normalized := strings.ToLower(strings.TrimSuffix(name, "."))
+	useCache := avoid == nil || !strings.Contains(normalized, ".")
 
 	// Cache check first. DNSKEY/DS records are large; chain validation
 	// otherwise re-fetches them for every signed answer.
@@ -425,7 +443,7 @@ func (r *Resolver) QueryDNSSEC(name string, qtype uint16, qclass uint16) (*dns.M
 	// TypeDS negatives signed by the child itself are poison: they come from
 	// asking the child for its own DS (closest-seed bug / island NODATA) and
 	// must not short-circuit the parent-side denial fetch.
-	if entry, ok := r.cache.Get(normalized, qtype, qclass); ok {
+	if entry, ok := r.cache.Get(normalized, qtype, qclass); ok && useCache {
 		if qtype == dns.TypeDS && len(entry.Records) == 0 && dsDenialSignedByChild(normalized, entry.Authority) {
 			r.logger.Debug("ignoring child-signed DS denial in cache", "name", normalized)
 		} else {
@@ -445,17 +463,18 @@ func (r *Resolver) QueryDNSSEC(name string, qtype uint16, qclass uint16) (*dns.M
 	// child zone would ask that zone for its own DS (which lives at the
 	// parent) and, worse, pull glue resolution into the closest-delegation
 	// path — a goroutine amplification hazard under Happy Eyeballs.
+	visited := r.newRequestVisited()
+	for ip := range avoid {
+		visited.MarkFailedIP(ip)
+	}
 	result, err := r.resolveIterativeFromInner(
-		normalized, qtype, qclass, 0, r.newRequestVisited(),
+		normalized, qtype, qclass, 0, visited,
 		toNameServerList(r.rootServers), "",
 		true, // skipValidation: validator is calling us, prevent recursion
 		nil,  // DNSSEC chain fetches never carry client subnet
 	)
 	if err != nil {
 		return nil, err
-	}
-	if result == nil {
-		return nil, errors.New("dnssec query: empty result")
 	}
 
 	// Cache positive answers so repeated chain walks reuse them.
@@ -551,7 +570,7 @@ func (r *Resolver) ResolveWithECSAndCD(name string, qtype uint16, qclass uint16,
 	// authoritatively answers." Order matters.
 	if lz := r.localZones.Load(); lz != nil {
 		if result := lz.Lookup(name, qtype, qclass); result != nil {
-			return result, nil
+			return r.chaseLocalCNAME(lz, result, qtype, qclass, clientECS, cd), nil
 		}
 	}
 
@@ -682,6 +701,9 @@ func (r *Resolver) resolveFromClosest(
 	result, err = r.resolveIterativeFromInner(
 		name, qtype, qclass, 0, visited, ns, zone, false, clientECS,
 	)
+	if result != nil && result.DNSSECStatus == "bogus" {
+		return r.retryBogus(name, qtype, qclass, clientECS, visited, result), nil
+	}
 	if zone == "" {
 		return result, err
 	}
@@ -707,6 +729,65 @@ func (r *Resolver) resolveFromClosest(
 	return result, err
 }
 
+const (
+	// maxBogusRetries bounds how often a Bogus answer is asked for again.
+	maxBogusRetries = 2
+	// bogusRetryPause is how long a name that stayed Bogus is not retried.
+	bogusRetryPause = 60 * time.Second
+)
+
+// avoidingQuerier fetches DNSSEC records without asking certain servers.
+type avoidingQuerier struct {
+	r     *Resolver
+	avoid map[string]struct{}
+}
+
+func (q avoidingQuerier) QueryDNSSEC(name string, qtype, qclass uint16) (*dns.Message, error) {
+	return q.r.queryDNSSEC(name, qtype, qclass, q.avoid)
+}
+
+// retryBogus asks again, from the root, after a Bogus answer. One stale or
+// tampered-with server is enough to get such an answer while the others are
+// fine (live: one of the six 9.in-addr.arpa servers delegates 9.9.9.in-addr.arpa
+// to servers with signatures that expired weeks ago), so the server that gave
+// the answer and the one that referred to it are left out, for the answer as
+// well as for the keys. Unbound does the same (val-max-restart). The full
+// validation applies to every attempt; if none does better, bogus stands.
+func (r *Resolver) retryBogus(name string, qtype, qclass uint16, clientECS *dns.ECSOption, visited *visitedSet, bogus *ResolveResult) *ResolveResult {
+	main := r.dnssecValidator.Load()
+	if _, _, hit := r.bogusRetries.Get(name, qtype, qclass); hit || main == nil {
+		return bogus
+	}
+	avoid := make(map[string]struct{}, 2*(maxBogusRetries+1))
+	for attempt := 0; attempt < maxBogusRetries; attempt++ {
+		for _, ip := range visited.lastServers {
+			// Every attempt starts at the roots; without them even their own
+			// names could not be resolved.
+			if !slices.ContainsFunc(r.rootServers, func(ns NameServer) bool { return ip == ns.IPv4 || ip == ns.IPv6 }) {
+				avoid[ip] = struct{}{}
+			}
+		}
+		r.logger.Debug("bogus answer; asking other servers", "name", name, "qtype", qtype, "avoiding", len(avoid))
+		// Same client request: its query budget and deadline still apply.
+		visited = newVisitedSetWithBudget(visited.budget)
+		for ip := range avoid {
+			visited.MarkFailedIP(ip)
+		}
+		visited.validator = main.ForRetry(avoidingQuerier{r, maps.Clone(avoid)})
+		result, err := r.resolveIterativeFromInner(name, qtype, qclass, 0, visited,
+			toNameServerList(r.rootServers), "", false, clientECS)
+		if err != nil || result.RCODE == dns.RCodeServFail && result.DNSSECStatus != "bogus" {
+			break // no other server left to ask
+		}
+		if result.DNSSECStatus != "bogus" {
+			main.ForgetKeys(name)
+			return result
+		}
+	}
+	r.bogusRetries.Put(name, qtype, qclass, dns.RCodeServFail, "")
+	return bogus
+}
+
 // resolveIterativeFromInner drives the iterative resolution loop. When
 // skipValidation is true the validator call on the terminal answer is bypassed
 // — used by QueryDNSSEC to fetch DNSKEY/DS records without recursing back into
@@ -724,6 +805,14 @@ func (r *Resolver) resolveIterativeFromInner(
 	skipValidation bool,
 	clientECS *dns.ECSOption,
 ) (*ResolveResult, error) {
+
+	validator := visited.validator
+	if validator == nil {
+		validator = r.dnssecValidator.Load()
+	}
+	if skipValidation {
+		validator = nil
+	}
 
 	if cnameDepth > r.config.MaxCNAMEDepth {
 		return nil, errors.New("CNAME chain too long")
@@ -747,18 +836,14 @@ func (r *Resolver) resolveIterativeFromInner(
 	// emptyNoDataResult turns a remembered empty NOERROR into the NODATA
 	// result once the delegation is exhausted (nil when there is none).
 	// Without an SOA there is no negative TTL, so it is not cached (RFC
-	// 2308 §5); in a signed zone the missing denial proof still makes the
-	// validator return Bogus.
+	// 2308 §5). It carries no signature, so in a signed zone it is Bogus.
 	emptyNoDataResult := func() *ResolveResult {
 		if emptyNoData == nil {
 			return nil
 		}
-		result := &ResolveResult{RCODE: dns.RCodeNoError, UpstreamECS: extractResponseECS(emptyNoData)}
-		result.DNSSECStatus = r.validateDenialIfEnabled(emptyNoData, name, qtype, skipValidation)
-		if result.DNSSECStatus == "bogus" {
-			return &ResolveResult{RCODE: dns.RCodeServFail, DNSSECStatus: "bogus"}
-		}
-		return result
+		return r.denialResult(validator, emptyNoData, name, qtype, &ResolveResult{
+			RCODE: dns.RCodeNoError, UpstreamECS: extractResponseECS(emptyNoData),
+		})
 	}
 
 	for depth := 0; depth < r.config.MaxDepth; depth++ {
@@ -843,6 +928,7 @@ func (r *Resolver) resolveIterativeFromInner(
 			continue
 		}
 		r.infraCache.RecordRTT(nsIP, time.Since(queryStart))
+		visited.lastServers = [2]string{visited.lastServers[1], nsIP}
 
 		// Bailiwick filter
 		security.SanitizeBailiwick(response, currentZone)
@@ -915,7 +1001,7 @@ func (r *Resolver) resolveIterativeFromInner(
 				// client subnet.
 				UpstreamECS: extractResponseECS(response),
 			}
-			if v := r.dnssecValidator.Load(); v != nil && !skipValidation {
+			if v := validator; v != nil {
 				r.metrics.SetDNSSECRolloverValidates(v.RolloverValidates())
 				vr, reason := v.ValidateResponseWithReason(response, name, qtype)
 				switch vr {
@@ -957,7 +1043,7 @@ func (r *Resolver) resolveIterativeFromInner(
 			// verdict is the AND of every hop's verdict (RFC 4035 §3.2.3:
 			// AD set only if every RRset in the answer is Authentic).
 			cnameVerdict := dnssec.Insecure
-			if v := r.dnssecValidator.Load(); v != nil && !skipValidation {
+			if v := validator; v != nil {
 				var cnameReason dnssec.FailureReason
 				cnameVerdict, cnameReason = v.ValidateResponseWithReason(response, name, dns.TypeCNAME)
 				if cnameVerdict == dnssec.Bogus {
@@ -1007,7 +1093,7 @@ func (r *Resolver) resolveIterativeFromInner(
 			// Same chain-validation logic as for CNAME: a forged DNAME would
 			// redirect the entire subtree below the owner.
 			dnameVerdict := dnssec.Insecure
-			if v := r.dnssecValidator.Load(); v != nil && !skipValidation {
+			if v := validator; v != nil {
 				var dnameReason dnssec.FailureReason
 				dnameVerdict, dnameReason = v.ValidateResponseWithReason(response, name, dns.TypeDNAME)
 				if dnameVerdict == dnssec.Bogus {
@@ -1037,9 +1123,7 @@ func (r *Resolver) resolveIterativeFromInner(
 			// not produced by signers (RFC 6672 §5.3) but if the upstream
 			// included one we preserve it.
 			var dnameRRs []dns.ResourceRecord
-			var sawCNAMEForQname bool
 			var dnameTTL uint32
-			lowerName := strings.ToLower(name)
 			for _, rr := range response.Answers {
 				if rr.Type == dns.TypeDNAME {
 					dnameRRs = append(dnameRRs, rr)
@@ -1050,9 +1134,6 @@ func (r *Resolver) resolveIterativeFromInner(
 				}
 				if rr.Type == dns.TypeCNAME {
 					dnameRRs = append(dnameRRs, rr)
-					if strings.ToLower(rr.Name) == lowerName {
-						sawCNAMEForQname = true
-					}
 					continue
 				}
 				if rr.Type == dns.TypeRRSIG {
@@ -1073,7 +1154,9 @@ func (r *Resolver) resolveIterativeFromInner(
 			// CNAME is intentionally NOT signed — RFC 6672 §3.2 forbids
 			// signing it because the DNAME RRSIG already authenticates the
 			// substitution rule.
-			if !sawCNAMEForQname && dnameTTL > 0 {
+			// (An answer that does carry a CNAME at qname never gets here:
+			// classifyResponse treats it as responseCNAME.)
+			if dnameTTL > 0 {
 				if rdata, err := dns.EncodeNameToBytes(target); err == nil {
 					dnameRRs = append(dnameRRs, dns.ResourceRecord{
 						Name:     name,
@@ -1119,9 +1202,9 @@ func (r *Resolver) resolveIterativeFromInner(
 				RCODE:       dns.RCodeNXDomain,
 				UpstreamECS: extractResponseECS(response),
 			}
-			result.DNSSECStatus = r.validateDenialIfEnabled(response, name, qtype, skipValidation)
+			result = r.denialResult(validator, response, name, qtype, result)
 			if result.DNSSECStatus == "bogus" {
-				return &ResolveResult{RCODE: dns.RCodeServFail, DNSSECStatus: "bogus"}, nil
+				return result, nil
 			}
 			// RFC 7871 §7.3: a negative learned while an ECS option is in
 			// flight is portable to the global (name,type,class) cache only
@@ -1166,9 +1249,9 @@ func (r *Resolver) resolveIterativeFromInner(
 				RCODE:       dns.RCodeNoError,
 				UpstreamECS: extractResponseECS(response),
 			}
-			result.DNSSECStatus = r.validateDenialIfEnabled(response, name, qtype, skipValidation)
+			result = r.denialResult(validator, response, name, qtype, result)
 			if result.DNSSECStatus == "bogus" {
-				return &ResolveResult{RCODE: dns.RCodeServFail, DNSSECStatus: "bogus"}, nil
+				return result, nil
 			}
 			if ecsGlobalScope(clientECS, result.UpstreamECS) {
 				r.cache.StoreNegativeWithStatus(name, qtype, qclass, cache.NegNoData, dns.RCodeNoError, response.Authority, result.DNSSECStatus)
@@ -1387,21 +1470,17 @@ func (r *Resolver) resolveNSHappyEyeballs(hostname string, delay time.Duration, 
 		defer timer.Stop()
 		select {
 		case <-ctx.Done():
-			results <- nsResult{err: context.Canceled}
-			return
 		case <-timer.C:
 		}
-		// Re-check after the delay — success on the first family cancels us.
-		select {
-		case <-ctx.Done():
+		// Checked after the select, which picks at random when both fired.
+		if ctx.Err() != nil {
 			results <- nsResult{err: context.Canceled}
 			return
-		default:
 		}
 		results <- resolveFamily(secondType, secondLabel)
 	}()
 
-	// Collect results — return the first success, or the last non-cancel error
+	// Collect results — return the first success, or the last error
 	// if both families completed unsuccessfully. The deferred join handles
 	// any loser still in flight.
 	var lastErr error
@@ -1411,12 +1490,7 @@ func (r *Resolver) resolveNSHappyEyeballs(hostname string, delay time.Duration, 
 			cancel()
 			return hostname, res.ip, nil
 		}
-		if !errors.Is(res.err, context.Canceled) {
-			lastErr = res.err
-		}
-	}
-	if lastErr == nil {
-		lastErr = errors.New("no reachable address for nameserver")
+		lastErr = res.err // never Canceled: only a success cancels the sibling
 	}
 	return "", "", lastErr
 }
@@ -1573,6 +1647,12 @@ type visitedSet struct {
 	// will not Happy-Eyeballs that same hostname again (re-entrancy storm
 	// under race: ServFail-all-NS → multi-GiB RSS).
 	nsAddrName string
+	// lastServers holds the last two servers that responded: the one behind
+	// the final answer and, before it, the one that referred to it.
+	lastServers [2]string
+	// validator replaces the resolver's validator for this request (see
+	// retryBogus); nil means the normal one.
+	validator *dnssec.Validator
 }
 
 func newVisitedSet() *visitedSet {
@@ -1919,9 +1999,8 @@ func verdictToStatus(v dnssec.ValidationResult) string {
 // string ("secure", "insecure", "bogus", or "" when validation is off).
 // Empty string keeps the result unsigned, leaving the caller free to
 // classify it as "insecure" by default.
-func (r *Resolver) validateDenialIfEnabled(response *dns.Message, name string, qtype uint16, skipValidation bool) string {
-	v := r.dnssecValidator.Load()
-	if v == nil || skipValidation {
+func (r *Resolver) validateDenialIfEnabled(v *dnssec.Validator, response *dns.Message, name string, qtype uint16) string {
+	if v == nil {
 		return ""
 	}
 	switch v.ValidateResponse(response, name, qtype) {
@@ -1944,6 +2023,16 @@ func (r *Resolver) validateDenialIfEnabled(response *dns.Message, name string, q
 	default:
 		return "insecure"
 	}
+}
+
+// denialResult records the validator's verdict on a denial in result, or
+// replaces it with SERVFAIL when the verdict is Bogus.
+func (r *Resolver) denialResult(v *dnssec.Validator, response *dns.Message, name string, qtype uint16, result *ResolveResult) *ResolveResult {
+	result.DNSSECStatus = r.validateDenialIfEnabled(v, response, name, qtype)
+	if result.DNSSECStatus == "bogus" {
+		return &ResolveResult{RCODE: dns.RCodeServFail, DNSSECStatus: "bogus"}
+	}
+	return result
 }
 
 // reportBogus forwards a DNSSEC validation failure to the zone's RFC 9567
@@ -2020,4 +2109,39 @@ func (r *Resolver) cacheDelegation(response *dns.Message, zone string) {
 	if hasNS {
 		r.cache.Store(zone, dns.TypeNS, dns.ClassIN, nsAndSigs, nil)
 	}
+}
+
+// chaseLocalCNAME completes a local-data answer that ends in a CNAME whose
+// target lies outside every local zone, by resolving the target normally and
+// appending its answer (RFC 1034 §3.6.2). Targets inside the local table were
+// already chased by LocalZoneTable. If the outside resolution fails, the
+// partial CNAME answer is returned so the client can still chase it itself.
+func (r *Resolver) chaseLocalCNAME(lz *LocalZoneTable, local *ResolveResult, qtype, qclass uint16, clientECS *dns.ECSOption, cd bool) *ResolveResult {
+	n := len(local.Answers)
+	if n == 0 || qtype == dns.TypeCNAME || qtype == dns.TypeANY || local.Answers[n-1].Type != dns.TypeCNAME {
+		return local
+	}
+	target, _, err := dns.DecodeName(local.Answers[n-1].RData, 0)
+	if err != nil {
+		return local
+	}
+	target = normalizeName(target)
+	// Same precedence as a direct query: local data for the target wins. A
+	// nil Lookup means no zone covers it, or a transparent zone does but has
+	// nothing at that name, and both go to normal resolution.
+	if lz.Lookup(target, qtype, qclass) != nil {
+		return local // local chain ended (loop, depth cap, or NODATA)
+	}
+	ext, err := r.ResolveWithECSAndCD(target, qtype, qclass, clientECS, cd)
+	if err != nil || ext == nil {
+		return local
+	}
+	out := *ext
+	out.Answers = append(append([]dns.ResourceRecord{}, local.Answers...), ext.Answers...)
+	// AD may only be set when every RRset is authenticated (RFC 4035
+	// §3.2.3), and the local CNAME is unsigned.
+	if out.DNSSECStatus == "secure" {
+		out.DNSSECStatus = "insecure"
+	}
+	return &out
 }

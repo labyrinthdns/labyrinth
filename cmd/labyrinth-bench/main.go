@@ -98,7 +98,7 @@ func buildRunConfig(target string, qps int, durationStr string, workers int, dom
 	}
 
 	if name == "" {
-		hostname, _ := os.Hostname()
+		hostname, _ := osHostname()
 		if hostname == "" {
 			hostname = "runner"
 		}
@@ -116,6 +116,8 @@ func buildRunConfig(target string, qps int, durationStr string, workers int, dom
 		ReportURL: reportURL,
 	}, nil
 }
+
+var osHostname = os.Hostname
 
 func cmdRun(args []string) error {
 	fs := flag.NewFlagSet("run", flag.ExitOnError)
@@ -155,11 +157,7 @@ func cmdServe(args []string) error {
 	addr := fs.String("addr", ":8080", "Listen address for coordinator web UI")
 	fs.Parse(args)
 
-	coordinator := NewCoordinator()
-	if err := coordinator.Serve(*addr); err != nil {
-		return err
-	}
-	return nil
+	return NewCoordinator().Serve(*addr) // ListenAndServe only returns on error
 }
 
 func cmdQuick(args []string) error {

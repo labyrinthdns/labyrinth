@@ -11,7 +11,7 @@ import (
 
 // TestSetupComplete_Singleflight pins the v0.7.55 gate: concurrent
 // POSTs to /api/setup/complete must not race past the setupDone check
-// into writeConfigYAML, where os.Create's O_TRUNC semantics let the
+// into renderConfigYAML, where os.Create's O_TRUNC semantics let the
 // second writer blow away the first writer's bytes mid-flush and
 // produce a corrupt config on disk. The endpoint is unauthenticated
 // by design (it bootstraps the very first admin), so an attacker

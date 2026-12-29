@@ -45,10 +45,7 @@ func testAdminServer(t *testing.T) *AdminServer {
 			QueryLogBuffer: 100,
 		},
 	}
-	srv, err := NewAdminServer(cfg, c, m, nil, logger, nil)
-	if err != nil {
-		t.Fatalf("failed to create admin server: %v", err)
-	}
+	srv := NewAdminServer(cfg, c, m, nil, logger, nil)
 	return srv
 }
 
@@ -74,10 +71,7 @@ func testAdminServerWithAuth(t *testing.T) (*AdminServer, string) {
 			},
 		},
 	}
-	srv, err := NewAdminServer(cfg, c, m, nil, logger, nil)
-	if err != nil {
-		t.Fatal(err)
-	}
+	srv := NewAdminServer(cfg, c, m, nil, logger, nil)
 	return srv, password
 }
 
@@ -289,10 +283,7 @@ func TestTimeSeries_Snapshot(t *testing.T) {
 func TestGenerateAndValidateJWT(t *testing.T) {
 	secret := []byte("test-secret-key-0123456789abcdef")
 
-	token, err := generateJWT("alice", secret)
-	if err != nil {
-		t.Fatalf("generateJWT: %v", err)
-	}
+	token := generateJWT("alice", secret)
 	if token == "" {
 		t.Fatal("empty token")
 	}
@@ -337,7 +328,7 @@ func TestValidateJWT_InvalidFormat(t *testing.T) {
 
 func TestValidateJWT_TamperedSignature(t *testing.T) {
 	secret := []byte("test-secret")
-	token, _ := generateJWT("carol", secret)
+	token := generateJWT("carol", secret)
 
 	// Flip a character in the middle of the signature to ensure actual tampering
 	parts := strings.SplitN(token, ".", 3)
@@ -357,7 +348,7 @@ func TestValidateJWT_TamperedSignature(t *testing.T) {
 }
 
 func TestValidateJWT_WrongSecret(t *testing.T) {
-	token, _ := generateJWT("dave", []byte("secret-A"))
+	token := generateJWT("dave", []byte("secret-A"))
 	_, err := validateJWT(token, []byte("secret-B"), nil)
 	if err == nil {
 		t.Fatal("expected error for wrong secret")
@@ -446,10 +437,7 @@ func TestRequireAuth_MissingToken(t *testing.T) {
 func TestRequireAuth_ValidBearerToken(t *testing.T) {
 	srv, _ := testAdminServerWithAuth(t)
 
-	token, err := generateJWT("admin", *srv.jwtSecret.Load())
-	if err != nil {
-		t.Fatal(err)
-	}
+	token := generateJWT("admin", *srv.jwtSecret.Load())
 
 	var gotUser string
 	handler := srv.requireAuth(func(w http.ResponseWriter, r *http.Request) {
@@ -475,7 +463,7 @@ func TestRequireAuth_ValidBearerToken(t *testing.T) {
 // don't leak via Referer / proxy access logs / browser history.
 func TestRequireAuth_QueryTokenRejectedOnPlainHTTP(t *testing.T) {
 	srv, _ := testAdminServerWithAuth(t)
-	token, _ := generateJWT("admin", *srv.jwtSecret.Load())
+	token := generateJWT("admin", *srv.jwtSecret.Load())
 
 	handler := srv.requireAuth(func(w http.ResponseWriter, r *http.Request) {
 		t.Fatal("handler must not be reached on plain HTTP ?token=")
@@ -495,7 +483,7 @@ func TestRequireAuth_QueryTokenRejectedOnPlainHTTP(t *testing.T) {
 // both Upgrade: websocket AND Connection: Upgrade.
 func TestRequireAuth_QueryTokenAcceptedOnWebSocketUpgrade(t *testing.T) {
 	srv, _ := testAdminServerWithAuth(t)
-	token, _ := generateJWT("admin", *srv.jwtSecret.Load())
+	token := generateJWT("admin", *srv.jwtSecret.Load())
 
 	var gotUser string
 	handler := srv.requireAuth(func(w http.ResponseWriter, r *http.Request) {
@@ -1655,10 +1643,7 @@ func TestNewAdminServer_DefaultQueryLogBuffer(t *testing.T) {
 			QueryLogBuffer: 0,
 		},
 	}
-	srv, err := NewAdminServer(cfg, c, m, nil, logger, nil)
-	if err != nil {
-		t.Fatalf("NewAdminServer failed: %v", err)
-	}
+	srv := NewAdminServer(cfg, c, m, nil, logger, nil)
 	if srv.queryLog.capacity != 1000 {
 		t.Fatalf("want default capacity 1000, got %d", srv.queryLog.capacity)
 	}
@@ -1947,7 +1932,7 @@ func TestFormatRData_FallbackHex(t *testing.T) {
 }
 
 // =========================================================================
-// 9. writeConfigYAML
+// 9. renderConfigYAML
 // =========================================================================
 
 func TestWriteConfigYAML(t *testing.T) {
@@ -1967,8 +1952,8 @@ func TestWriteConfigYAML(t *testing.T) {
 		LogFormat:      "json",
 	}
 
-	if err := writeConfigYAML(path, cfg, "$2a$10$fakehash"); err != nil {
-		t.Fatalf("writeConfigYAML: %v", err)
+	if err := os.WriteFile(path, renderConfigYAML(cfg, "$2a$10$fakehash"), 0o600); err != nil {
+		t.Fatalf("renderConfigYAML: %v", err)
 	}
 
 	data, err := os.ReadFile(path)
@@ -2007,7 +1992,7 @@ func TestWriteConfigYAML_NoRateLimit(t *testing.T) {
 		LogFormat:  "text",
 	}
 
-	if err := writeConfigYAML(path, cfg, ""); err != nil {
+	if err := os.WriteFile(path, renderConfigYAML(cfg, ""), 0o600); err != nil {
 		t.Fatal(err)
 	}
 
@@ -2035,7 +2020,7 @@ func TestWriteConfigYAML_SpecialCharEscape(t *testing.T) {
 	}
 
 	hash := "$2a$10$abc#def"
-	if err := writeConfigYAML(path, cfg, hash); err != nil {
+	if err := os.WriteFile(path, renderConfigYAML(cfg, hash), 0o600); err != nil {
 		t.Fatal(err)
 	}
 

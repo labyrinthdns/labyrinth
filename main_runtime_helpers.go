@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"log/slog"
 	"net/http"
@@ -40,14 +41,11 @@ func startHTTPServices(
 	logger *slog.Logger,
 	blocklistMgr *blocklist.Manager,
 	configPath string,
-) error {
+) (*tls.Config, error) {
+	var autoTLS *tls.Config
 	// Start web dashboard (replaces standalone metrics server when enabled)
 	if cfg.Web.Enabled {
-		adminServer, err := web.NewAdminServer(cfg, c, m, res, logger, blocklistMgr)
-		if err != nil {
-			logger.Error("failed to create admin server", "error", err)
-			return err
-		}
+		adminServer := web.NewAdminServer(cfg, c, m, res, logger, blocklistMgr)
 		adminServer.SetConfigPath(configPath)
 
 		// Hot-reload hook: settings that can be applied without restart.
@@ -75,6 +73,7 @@ func startHTTPServices(
 				logger,
 			)
 			adminServer.SetCertManager(cm)
+			autoTLS = cm.TLSConfig()
 			logger.Info("auto-tls enabled",
 				"domain", cfg.Web.AutoTLSDomain,
 				"cache_dir", cfg.Web.AutoTLSCacheDir,
@@ -103,9 +102,7 @@ func startHTTPServices(
 		// admin path (top lists + query log + client counters) does not
 		// contend with every cache hit; errors/uncached always recorded.
 		adminServer.SetQuerySampleEvery(16)
-		handler.OnQuery = func(client, qname, qtype, rcode string, cached bool, durationMs float64) {
-			adminServer.RecordQuery(client, qname, qtype, rcode, cached, durationMs)
-		}
+		handler.OnQuery = adminServer.RecordQuery
 
 		go func() {
 			logger.Info("web dashboard starting", "addr", cfg.Web.Addr)
@@ -121,10 +118,12 @@ func startHTTPServices(
 		if cfg.Zabbix.Enabled && cfg.Zabbix.Addr != "" {
 			go func() {
 				logger.Info("zabbix agent starting", "addr", cfg.Zabbix.Addr)
-				web.StartZabbixAgent(ctx, cfg.Zabbix.Addr, m, c, logger)
+				if err := web.StartZabbixAgent(ctx, cfg.Zabbix.Addr, m, c, logger); err != nil {
+					logger.Error("zabbix agent error", "error", err)
+				}
 			}()
 		}
-		return nil
+		return autoTLS, nil
 	}
 
 	// Standalone metrics server (legacy mode)
@@ -182,12 +181,14 @@ func startHTTPServices(
 			// connections inflate resolver memory by orders of magnitude.
 			MaxHeaderBytes: 16 << 10,
 		}
-		if err := metricsSrv.ListenAndServe(); err != nil {
+		stop := context.AfterFunc(ctx, func() { _ = metricsSrv.Close() })
+		defer stop()
+		if err := metricsSrv.ListenAndServe(); !errors.Is(err, http.ErrServerClosed) {
 			logger.Error("metrics server error", "error", err)
 		}
 	}()
 
-	return nil
+	return nil, nil
 }
 
 func startDNSServers(
@@ -329,19 +330,16 @@ func waitForShutdown(
 	for {
 		select {
 		case sig := <-sigCh:
-			switch sig {
-			case syscall.SIGINT, syscall.SIGTERM:
-				logger.Info("shutting down", "signal", sig)
-				cancel()
-				time.Sleep(cfg.Server.GracefulPeriod)
-				stats := c.Stats()
-				logger.Info("final stats", "cache_entries", stats.Entries)
-				// Clean up PID file if running as daemon
-				if daemonMode && cfg.Daemon.PIDFile != "" {
-					daemon.RemovePID(cfg.Daemon.PIDFile)
-				}
-				return 0
+			logger.Info("shutting down", "signal", sig)
+			cancel()
+			time.Sleep(cfg.Server.GracefulPeriod)
+			stats := c.Stats()
+			logger.Info("final stats", "cache_entries", stats.Entries)
+			// Clean up PID file if running as daemon
+			if daemonMode && cfg.Daemon.PIDFile != "" {
+				daemon.RemovePID(cfg.Daemon.PIDFile)
 			}
+			return 0
 
 		case err := <-errCh:
 			if ctx.Err() != nil {

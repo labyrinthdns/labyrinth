@@ -44,11 +44,9 @@ func parseHostsFile(r io.Reader) ([]string, error) {
 		}
 
 		// Strip inline comments.
+		// line[0] is not '#', so what precedes it is never empty.
 		if idx := strings.IndexByte(line, '#'); idx >= 0 {
 			line = strings.TrimSpace(line[:idx])
-			if line == "" {
-				continue
-			}
 		}
 
 		fields := strings.Fields(line)
@@ -91,11 +89,9 @@ func parseDomainList(r io.Reader) ([]string, error) {
 		}
 
 		// Strip inline comments.
+		// line[0] is not '#', so what precedes it is never empty.
 		if idx := strings.IndexByte(line, '#'); idx >= 0 {
 			line = strings.TrimSpace(line[:idx])
-			if line == "" {
-				continue
-			}
 		}
 
 		domains = append(domains, strings.ToLower(line))

@@ -19,8 +19,10 @@ const (
 
 // RRL implements Response Rate Limiting to prevent DNS amplification attacks.
 type RRL struct {
-	mu                 sync.Mutex
-	entries            map[rrlKey]*rrlEntry
+	mu      sync.Mutex
+	entries map[rrlKey]*rrlEntry
+	// maxEntries overrides MaxRRLEntries for tests. Zero means the default.
+	maxEntries         int
 	evictionHeap       rrlEntryHeap
 	responsesPerSecond float64
 	slipRatio          int
@@ -126,7 +128,11 @@ func (r *RRL) AllowResponse(sourceIP string, qname string, responseType string) 
 
 	entry, ok := r.entries[key]
 	if !ok {
-		if len(r.entries) >= MaxRRLEntries {
+		limit := r.maxEntries
+		if limit == 0 {
+			limit = MaxRRLEntries
+		}
+		if len(r.entries) >= limit {
 			r.evictOldestLocked()
 		}
 		entry = &rrlEntry{

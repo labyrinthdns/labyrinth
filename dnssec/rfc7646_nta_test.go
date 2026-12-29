@@ -122,6 +122,7 @@ func TestNTAStore_Cleanup(t *testing.T) {
 func TestValidateResponse_NTAOverridesBogus(t *testing.T) {
 	mq := &mockQuerier{responses: make(map[string]*dns.Message)}
 	v := NewValidator(mq, nil)
+	v.storeInsecureZone(".", nil) // the tree is provably unsigned
 
 	// Without an NTA, an unsigned answer returns Insecure with ReasonNone.
 	resp := &dns.Message{

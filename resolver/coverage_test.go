@@ -625,35 +625,11 @@ func TestQueryDNSSEC(t *testing.T) {
 // --- DNSSEC validation paths in resolveIterative (resolver.go:204-218) ---
 
 func TestResolveIterativeDNSSECInsecure(t *testing.T) {
-	// Response has no RRSIG -> validator returns Insecure -> covers lines 210-211
-	mock := startMockDNS(t, func(q *dns.Message) *dns.Message {
-		if len(q.Questions) == 0 {
-			return nil
-		}
-		return &dns.Message{
-			Header:    dns.Header{Flags: dns.NewFlagBuilder().SetQR(true).Build()},
-			Questions: q.Questions,
-			Answers: []dns.ResourceRecord{{
-				Name: q.Questions[0].Name, Type: dns.TypeA, Class: dns.ClassIN,
-				TTL: 300, RDLength: 4, RData: []byte{10, 0, 0, 1},
-			}},
-		}
-	})
-	defer mock.close()
-
-	r := testResolver(t, mock)
-	logger := slog.New(slog.NewTextHandler(os.Stderr, &slog.HandlerOptions{Level: slog.LevelWarn}))
-	r.EnableDNSSEC(logger)
-
+	// No RRSIG in a provably unsigned zone -> Insecure.
+	r, _, _ := newSignedTestResolver(t)
 	result, err := r.Resolve("insecure.example.com", dns.TypeA, dns.ClassIN)
-	if err != nil {
-		t.Fatalf("error: %v", err)
-	}
-	if result.RCODE != dns.RCodeNoError {
-		t.Errorf("expected NOERROR, got %d", result.RCODE)
-	}
-	if result.DNSSECStatus != "insecure" {
-		t.Errorf("expected DNSSECStatus 'insecure', got %q", result.DNSSECStatus)
+	if err != nil || result.RCODE != dns.RCodeNoError || result.DNSSECStatus != "insecure" {
+		t.Errorf("unsigned zone: %+v %v", result, err)
 	}
 }
 
@@ -735,9 +711,8 @@ func TestResolveIterativeDNSSECBogus(t *testing.T) {
 	}
 }
 
-func TestResolveIterativeDNSSECIndeterminate(t *testing.T) {
-	// Response has RRSIG with valid time but DNSKEY can't be fetched ->
-	// validator returns Indeterminate -> covers default case lines 216-217
+func TestResolveIterativeDNSSECNoKeys(t *testing.T) {
+	// Response has RRSIG with valid time but DNSKEY can't be fetched.
 	mock := startMockDNS(t, func(q *dns.Message) *dns.Message {
 		if len(q.Questions) == 0 {
 			return nil
@@ -799,9 +774,9 @@ func TestResolveIterativeDNSSECIndeterminate(t *testing.T) {
 	if err != nil {
 		t.Fatalf("error: %v", err)
 	}
-	// Indeterminate hits the default case -> DNSSECStatus = "insecure"
-	if result.DNSSECStatus != "insecure" {
-		t.Errorf("expected DNSSECStatus 'insecure' for indeterminate, got %q", result.DNSSECStatus)
+	// No key can be fetched, so nothing excuses the unverifiable signature.
+	if result.DNSSECStatus != "bogus" || result.DNSSECReason != "chain-unavailable" {
+		t.Errorf("status %q reason %q, want bogus/chain-unavailable", result.DNSSECStatus, result.DNSSECReason)
 	}
 }
 

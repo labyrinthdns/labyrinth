@@ -103,10 +103,7 @@ func ParseRPZ(r io.Reader) ([]RPZRule, error) {
 		}
 
 		rrtype := strings.ToUpper(fields[idx])
-		rdata := ""
-		if idx+1 < len(fields) {
-			rdata = strings.ToLower(fields[idx+1])
-		}
+		rdata := strings.ToLower(fields[idx+1])
 
 		var action RPZAction
 
@@ -129,9 +126,6 @@ func ParseRPZ(r io.Reader) ([]RPZRule, error) {
 				continue
 			}
 		case "A":
-			if rdata == "" {
-				continue
-			}
 			ip := net.ParseIP(rdata)
 			if ip == nil {
 				continue
@@ -142,9 +136,6 @@ func ParseRPZ(r io.Reader) ([]RPZRule, error) {
 			}
 			action = RPZAction{Type: RPZActionLocalA, IP: ipv4}
 		case "AAAA":
-			if rdata == "" {
-				continue
-			}
 			ip := net.ParseIP(rdata)
 			if ip == nil {
 				continue

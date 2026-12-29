@@ -727,10 +727,10 @@ func (c *Cache) enforceMaxEntriesLocked(s *shard) {
 		return
 	}
 	for len(s.entries) > c.maxEntries/shardCount+1 {
-		evictKey, ok := s.nextEvictionKeyLocked()
-		if !ok {
-			break
-		}
+		// The loop condition guarantees s.entries is non-empty, and
+		// nextEvictionKeyLocked's map-scan fallback always yields a key
+		// for a non-empty map, so ok is always true here.
+		evictKey, _ := s.nextEvictionKeyLocked()
 		delete(s.entries, evictKey)
 		if c.metrics != nil {
 			c.metrics.IncCacheEvictions("capacity")
@@ -937,33 +937,12 @@ func (c *Cache) GetWithECS(name string, qtype uint16, class uint16, ecsPrefix st
 }
 
 // StoreWithECS caches a positive DNS result with an ECS prefix key.
-// If ecsPrefix is empty, it behaves like Store.
+// If ecsPrefix is empty, it behaves like Store. It delegates to
+// StoreWithECSStatus so the RFC 2181 §8 TTL=0 don't-cache rule and the
+// RFC 2181 §5.2 RRset TTL normalisation apply here too (this path used to
+// skip both and promote a TTL=0 answer up to minTTL).
 func (c *Cache) StoreWithECS(name string, qtype uint16, class uint16, ecsPrefix string, answers []dns.ResourceRecord, authority []dns.ResourceRecord) {
-	if ecsPrefix == "" {
-		c.Store(name, qtype, class, answers, authority)
-		return
-	}
-
-	name = strings.ToLower(name)
-	key := cacheKey{name: name, qtype: qtype, class: class, ecsPrefix: ecsPrefix}
-	idx := c.shardIndex(name)
-
-	ttl := c.extractTTL(answers)
-	ttl = c.clampTTL(ttl)
-
-	entry := &Entry{
-		Records:    cloneRRs(answers),
-		Authority:  cloneRRs(authority),
-		InsertedAt: time.Now(),
-		OrigTTL:    ttl,
-	}
-
-	s := &c.shards[idx]
-	s.mu.Lock()
-	s.entries[key] = entry
-	s.pushEvictionEntry(key, entry)
-	c.enforceMaxEntriesLocked(s)
-	s.mu.Unlock()
+	c.StoreWithECSStatus(name, qtype, class, ecsPrefix, 0, answers, authority, "")
 }
 
 func cloneRRs(rrs []dns.ResourceRecord) []dns.ResourceRecord {

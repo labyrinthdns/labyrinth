@@ -46,10 +46,19 @@ func normalizeDashboardPanelIDs(ids []string) []string {
 }
 
 func buildDashboardLayoutBlock(panelOrder, hiddenPanels []string) string {
+	return renderDashboardLayoutBlock(panelOrder, hiddenPanels, true)
+}
+
+// renderDashboardLayoutBlock renders the managed layout block. withWebHeader
+// emits a top-level "web:" section; without it the block is the body of an
+// existing "web:" section (2-space indented, as the config parser expects).
+func renderDashboardLayoutBlock(panelOrder, hiddenPanels []string, withWebHeader bool) string {
 	var b strings.Builder
 	b.WriteString(dashboardLayoutBeginMarker)
 	b.WriteString("\n")
-	b.WriteString("web:\n")
+	if withWebHeader {
+		b.WriteString("web:\n")
+	}
 	b.WriteString("  dashboard:\n")
 
 	b.WriteString("    panel_order:")
@@ -81,20 +90,49 @@ func buildDashboardLayoutBlock(panelOrder, hiddenPanels []string) string {
 	return b.String()
 }
 
-func upsertDashboardLayoutBlock(content string, panelOrder, hiddenPanels []string) string {
-	block := buildDashboardLayoutBlock(panelOrder, hiddenPanels)
+// isTopLevelWebHeader reports whether line opens the top-level "web:" mapping
+// (column 0, no inline value, optional trailing comment).
+func isTopLevelWebHeader(line string) bool {
+	if i := strings.Index(line, "#"); i >= 0 {
+		line = line[:i]
+	}
+	return strings.TrimRight(line, " \t\r\n") == "web:"
+}
 
+// upsertDashboardLayoutBlock writes the managed layout block into content,
+// replacing any previous block.
+//
+// When the document already has a top-level "web:" section the block is
+// nested inside it instead of opening a second "web:" key. A second top-level
+// "web:" is accepted by the config parser but is a duplicate YAML key, so
+// /api/config/raw (rejectDuplicateYAMLKeys) refused to save the file again
+// after any dashboard layout change. A block in that older shape is migrated
+// on the next save because the previous block is always removed first.
+func upsertDashboardLayoutBlock(content string, panelOrder, hiddenPanels []string) string {
 	start := strings.Index(content, dashboardLayoutBeginMarker)
 	end := strings.Index(content, dashboardLayoutEndMarker)
 	if start >= 0 && end > start {
 		end += len(dashboardLayoutEndMarker)
-		updated := content[:start] + block + strings.TrimLeft(content[end:], "\r\n")
+		content = content[:start] + strings.TrimLeft(content[end:], "\r\n")
+	}
+
+	lines := strings.SplitAfter(content, "\n")
+	for i, line := range lines {
+		if !isTopLevelWebHeader(line) {
+			continue
+		}
+		if !strings.HasSuffix(line, "\n") {
+			lines[i] = line + "\n"
+		}
+		block := renderDashboardLayoutBlock(panelOrder, hiddenPanels, false)
+		updated := strings.Join(lines[:i+1], "") + block + strings.Join(lines[i+1:], "")
 		if !strings.HasSuffix(updated, "\n") {
 			updated += "\n"
 		}
 		return updated
 	}
 
+	block := buildDashboardLayoutBlock(panelOrder, hiddenPanels)
 	trimmed := strings.TrimRight(content, "\r\n")
 	if trimmed == "" {
 		return block

@@ -196,9 +196,13 @@ func RunBenchmark(cfg RunConfig, onSnapshot func(RunResult)) RunResult {
 	return result
 }
 
+// dialQuery opens a worker's socket; a variable so tests can inject a
+// connection whose writes fail.
+var dialQuery = net.DialTimeout
+
 func worker(id int, cfg RunConfig, deadline time.Time, tokens <-chan struct{}, stats *liveStats, latencyCh chan<- queryLatency) {
 	// Each worker gets its own UDP connection.
-	conn, err := net.DialTimeout("udp", cfg.Target, 2*time.Second)
+	conn, err := dialQuery("udp", cfg.Target, 2*time.Second)
 	if err != nil {
 		// Record all remaining as errors.
 		for range tokens {
@@ -429,16 +433,12 @@ func buildHistogram(latencies []int64) []HistBucket {
 
 	for _, ns := range latencies {
 		ms := float64(ns) / 1e6
-		placed := false
+		// The last bucket is open-ended, so every sample lands somewhere.
 		for i := range buckets {
-			if ms < buckets[i].MaxMs || (i == len(buckets)-1) {
+			if ms < buckets[i].MaxMs || i == len(buckets)-1 {
 				buckets[i].Count++
-				placed = true
 				break
 			}
-		}
-		if !placed {
-			buckets[len(buckets)-1].Count++
 		}
 	}
 

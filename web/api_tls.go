@@ -63,7 +63,10 @@ func (s *AdminServer) handleTLSRenew(w http.ResponseWriter, r *http.Request) {
 	}
 
 	if err := s.certMgr.ForceRenew(r.Context()); err != nil {
-		http.Error(w, `{"error":"`+err.Error()+`"}`, http.StatusInternalServerError)
+		// Encode rather than concatenate: certmanager errors quote the
+		// cache key, which would otherwise break the JSON body.
+		body, _ := json.Marshal(map[string]string{"error": err.Error()})
+		http.Error(w, string(body), http.StatusInternalServerError)
 		return
 	}
 

@@ -1475,24 +1475,10 @@ func TestResolveIterativeDNAMEChaseError(t *testing.T) {
 	}
 }
 
-// ---------------------------------------------------------------------------
-// encodeRData: AAAA with valid IPv4 (returns 16 bytes) (localzone.go:283-285)
-// This is effectively unreachable since net.ParseIP always returns a non-nil
-// result when the initial parse succeeds, but we can cover it by testing
-// the "not an IPv6 address" error with something that parses but isn't IPv6.
-// Actually line 283-285 is for AAAA where ip.To16() returns nil, which
-// never happens for a valid net.IP. We'll just test what we can.
-// ---------------------------------------------------------------------------
-
+// An IPv4 address is a configuration mistake for AAAA, not ::ffff:a.b.c.d.
 func TestEncodeRDataAAAAWithIPv4(t *testing.T) {
-	// An IPv4 address used as AAAA will still work (net.ParseIP returns
-	// IPv4-mapped-IPv6 from To16), which is valid behavior
-	rdata, err := encodeRData(dns.TypeAAAA, "192.0.2.1")
-	if err != nil {
-		t.Fatalf("unexpected error: %v", err)
-	}
-	if len(rdata) != 16 {
-		t.Errorf("expected 16 bytes, got %d", len(rdata))
+	if rdata, err := encodeRData(dns.TypeAAAA, "192.0.2.1"); err == nil {
+		t.Fatalf("IPv4 address accepted as AAAA: %v", rdata)
 	}
 }
 

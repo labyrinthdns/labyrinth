@@ -163,8 +163,6 @@ func (s *DoTServer) Serve(ctx context.Context) error {
 	}
 }
 
-// handleDoT processes DNS queries on a single TLS connection.
-// It uses the same length-prefixed DNS message framing as TCP (RFC 1035 / RFC 7858).
 func (s *DoTServer) releaseClientConn(ip string) {
 	if s.maxConnsPerClient <= 0 {
 		return
@@ -177,7 +175,17 @@ func (s *DoTServer) releaseClientConn(ip string) {
 	s.clientMu.Unlock()
 }
 
+// handleDoT processes DNS queries on a single TLS connection.
+// It uses the same length-prefixed DNS message framing as TCP (RFC 1035 / RFC 7858).
 func (s *DoTServer) handleDoT(conn net.Conn) {
+	// Same last line of defence as the UDP and TCP servers: without it a
+	// panic in this goroutine terminates the whole process.
+	defer func() {
+		if r := recover(); r != nil {
+			s.logger.Error("panic in DoT handler", "client", conn.RemoteAddr(), "panic", r)
+		}
+	}()
+
 	// Set initial deadline for the first query
 	conn.SetDeadline(time.Now().Add(s.timeout))
 

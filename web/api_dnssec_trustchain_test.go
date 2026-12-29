@@ -98,10 +98,7 @@ func trustChainServer(t *testing.T, mock *countingMockRoot) *AdminServer {
 	cfg := &config.Config{
 		Web: config.WebConfig{Enabled: true, Addr: "127.0.0.1:0", QueryLogBuffer: 100},
 	}
-	srv, err := NewAdminServer(cfg, c, m, res, logger, nil)
-	if err != nil {
-		t.Fatalf("NewAdminServer: %v", err)
-	}
+	srv := NewAdminServer(cfg, c, m, res, logger, nil)
 	return srv
 }
 

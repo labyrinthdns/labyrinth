@@ -36,7 +36,7 @@ func readDiskUsageBytes(path string) (total uint64, free uint64, targetPath stri
 	}
 
 	total = stat.Blocks * uint64(stat.Bsize)
-	free = stat.Bavail * uint64(stat.Bsize)
+	free = uint64(stat.Bavail) * uint64(stat.Bsize)
 	return total, free, targetPath, nil
 }
 

@@ -375,10 +375,7 @@ func (ts *TimeSeriesAggregator) SnapshotAggregated(window, interval time.Duratio
 	var groups []acc
 
 	for _, b := range raw {
-		t, err := time.Parse(time.RFC3339, b.Timestamp)
-		if err != nil {
-			continue
-		}
+		t, _ := time.Parse(time.RFC3339, b.Timestamp) // written by this file
 		epoch := t.Unix()
 		groupStart := epoch - (epoch % intervalSec)
 

@@ -1,11 +1,14 @@
 package web
 
 import (
+	"bytes"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
 	"os"
 	"strings"
+	"unicode"
 
 	"github.com/labyrinthdns/labyrinth/config"
 )
@@ -23,14 +26,11 @@ const (
 
 // validateSetupRequest enforces the caps above. Returns the first
 // violation as an error so the operator gets a clear message about
-// which field is wrong.
+// which field is wrong. The password is checked by HashPassword.
 func validateSetupRequest(req *SetupRequest) error {
 	req.Username = strings.TrimSpace(req.Username)
 	if req.Username == "" {
 		return fmt.Errorf("username is required")
-	}
-	if err := ValidatePassword(req.Password); err != nil {
-		return err
 	}
 	if len(req.ListenAddr) > setupMaxStringLen {
 		return fmt.Errorf("listen_addr exceeds %d-byte cap", setupMaxStringLen)
@@ -41,8 +41,14 @@ func validateSetupRequest(req *SetupRequest) error {
 	if len(req.Username) > setupMaxStringLen {
 		return fmt.Errorf("username exceeds %d-byte cap", setupMaxStringLen)
 	}
-	if strings.ContainsAny(req.Username, "\r\n\x00") {
-		return fmt.Errorf("username contains invalid control characters")
+	// A line break would otherwise start a new line of the YAML file.
+	for field, value := range map[string]string{
+		"username": req.Username, "listen_addr": req.ListenAddr, "web_addr": req.WebAddr,
+		"log_level": req.LogLevel, "log_format": req.LogFormat,
+	} {
+		if strings.ContainsFunc(value, unicode.IsControl) {
+			return fmt.Errorf("%s contains invalid control characters", field)
+		}
 	}
 	if len(req.LogLevel) > setupMaxStringLen {
 		return fmt.Errorf("log_level exceeds %d-byte cap", setupMaxStringLen)
@@ -135,9 +141,7 @@ func (s *AdminServer) handleSetupComplete(w http.ResponseWriter, r *http.Request
 
 	passwordHash, err := HashPassword(req.Password)
 	if err != nil {
-		// validateSetupRequest already checked the password policy; reaching
-		// this branch means bcrypt itself failed.
-		jsonResponse(w, http.StatusInternalServerError, map[string]string{"error": "failed to hash password"})
+		jsonResponse(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
 		return
 	}
 
@@ -170,27 +174,26 @@ func (s *AdminServer) handleSetupComplete(w http.ResponseWriter, r *http.Request
 		jsonResponse(w, http.StatusConflict, map[string]string{"error": "config already exists; refusing to overwrite"})
 		return
 	}
-	if err := writeConfigYAML(cfgPath, req, passwordHash); err != nil {
+	// Check the result before it reaches the disk. A setting that stops the
+	// next start (an unusable listen_addr, say) could not be corrected here
+	// any more: once a config exists, every further attempt gets a 409.
+	content := renderConfigYAML(req, passwordHash)
+	published, err := checkSetupConfig(content, &req)
+	if err != nil {
+		jsonResponse(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
+		return
+	}
+	if err := os.WriteFile(cfgPath, content, 0o600); err != nil {
 		jsonResponse(w, http.StatusInternalServerError, map[string]string{"error": "failed to write config: " + err.Error()})
 		return
 	}
-	// L-2: tighten permissions on the file containing the bcrypt hash.
-	// Best-effort — Windows permissions semantics differ; ignore failure.
+	// L-2: WriteFile keeps the mode of an existing (empty) file; tighten it, as
+	// the file holds the bcrypt hash. Best-effort: Windows semantics differ.
 	_ = os.Chmod(cfgPath, 0o600)
 
-	// Setup changes the auth boundary immediately. Parse the bytes just written
-	// and publish that complete snapshot in one atomic Store so protected APIs
-	// and /api/auth/login observe exactly the persisted credentials together.
-	persisted, err := os.ReadFile(cfgPath)
-	if err != nil {
-		jsonResponse(w, http.StatusInternalServerError, map[string]string{"error": "failed to load written config: " + err.Error()})
-		return
-	}
-	published, err := config.Parse(persisted)
-	if err != nil {
-		jsonResponse(w, http.StatusInternalServerError, map[string]string{"error": "failed to load written config: " + err.Error()})
-		return
-	}
+	// Setup changes the auth boundary immediately: publish the complete snapshot
+	// in one atomic Store so protected APIs and /api/auth/login observe exactly
+	// the persisted credentials together.
 	s.config.Store(published)
 	s.setupDone.Store(true)
 	s.logger.Info("setup completed, config written", "path", cfgPath)
@@ -198,13 +201,25 @@ func (s *AdminServer) handleSetupComplete(w http.ResponseWriter, r *http.Request
 	jsonResponse(w, http.StatusOK, map[string]string{"status": "setup complete"})
 }
 
-// writeConfigYAML writes a labyrinth.yaml config file using fmt.Fprintf (no YAML library).
-func writeConfigYAML(path string, cfg SetupRequest, passwordHash string) error {
-	f, err := os.Create(path)
-	if err != nil {
-		return fmt.Errorf("create config file: %w", err)
+// checkSetupConfig parses the generated file as the next start will and
+// rejects it when a setting would be refused, ignored or read back changed.
+func checkSetupConfig(content []byte, req *SetupRequest) (*config.Config, error) {
+	problems, err := config.LintContent(content)
+	if len(problems) > 0 {
+		return nil, errors.New(problems[0])
 	}
-	defer f.Close()
+	cfg, _ := config.Parse(content) // fails exactly when LintContent did
+	if err == nil && cfg.Web.Auth.Username != req.Username {
+		// The config parser has no escape sequences, so a quote or backslash
+		// would come back as a different name and lock the operator out.
+		err = errors.New("username contains characters the config file cannot hold")
+	}
+	return cfg, err
+}
+
+// renderConfigYAML builds a labyrinth.yaml using fmt.Fprintf (no YAML library).
+func renderConfigYAML(cfg SetupRequest, passwordHash string) []byte {
+	f := new(bytes.Buffer)
 
 	// Escape YAML string values that might contain special characters
 	escYAML := func(s string) string {
@@ -256,5 +271,5 @@ func writeConfigYAML(path string, cfg SetupRequest, passwordHash string) error {
 		fmt.Fprintf(f, "    password_hash: %s\n", escYAML(passwordHash))
 	}
 
-	return nil
+	return f.Bytes()
 }

@@ -55,26 +55,22 @@ func (l *fallbackFileLog) write(rec fallbackLogRecord) {
 	if rec.Time == "" {
 		rec.Time = time.Now().UTC().Format(time.RFC3339Nano)
 	}
-	line, err := json.Marshal(rec)
-	if err != nil {
-		return
-	}
+	line, _ := json.Marshal(rec) // plain strings, ints and bools: cannot fail
 	line = append(line, '\n')
 
 	l.mu.Lock()
 	defer l.mu.Unlock()
-	if err := l.ensureOpenLocked(); err != nil {
-		return
-	}
-	if st, err := l.f.Stat(); err == nil && st.Size()+int64(len(line)) > fallbackLogMaxBytes {
-		_ = l.f.Close()
-		l.f = nil
+	if st, err := os.Stat(l.path); err == nil && st.Size()+int64(len(line)) > fallbackLogMaxBytes {
+		if l.f != nil {
+			_ = l.f.Close()
+			l.f = nil
+		}
 		if err := os.Rename(l.path, l.path+".1"); err != nil {
 			return
 		}
-		if err := l.ensureOpenLocked(); err != nil {
-			return
-		}
+	}
+	if err := l.ensureOpenLocked(); err != nil {
+		return
 	}
 	_, _ = l.f.Write(line)
 }

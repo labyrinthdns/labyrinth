@@ -1148,8 +1148,8 @@ func TestValidateResponse_FetchDNSKEYError(t *testing.T) {
 	}
 
 	result := s.v.ValidateResponse(resp, "example.com.", dns.TypeA)
-	if result != Indeterminate {
-		t.Errorf("ValidateResponse with DNSKEY fetch error: got %v, want Indeterminate", result)
+	if result != Bogus {
+		t.Errorf("ValidateResponse with DNSKEY fetch error: got %v, want Bogus", result)
 	}
 }
 
@@ -1177,8 +1177,8 @@ func TestValidateResponse_NoMatchingDNSKEY(t *testing.T) {
 	}
 
 	result := s.v.ValidateResponse(resp, "example.com.", dns.TypeA)
-	if result != Indeterminate {
-		t.Errorf("ValidateResponse with no matching DNSKEY: got %v, want Indeterminate", result)
+	if result != Bogus {
+		t.Errorf("ValidateResponse with no matching DNSKEY: got %v, want Bogus", result)
 	}
 }
 
@@ -1246,8 +1246,8 @@ func TestValidateResponse_TrustChainFailure(t *testing.T) {
 	// Actually: the trust chain starts at root, validates root KSK against trust anchors.
 	// Then for "com.", it needs to fetchDNSKEYs("com.") which will fail -> Indeterminate.
 	result := s.v.ValidateResponse(resp, "example.com.", dns.TypeA)
-	if result != Indeterminate {
-		t.Errorf("ValidateResponse with trust chain failure: got %v, want Indeterminate", result)
+	if result != Bogus {
+		t.Errorf("ValidateResponse with trust chain failure: got %v, want Bogus", result)
 	}
 }
 
@@ -1279,9 +1279,9 @@ func TestValidateResponse_NoMatchingRRsForRRSIG(t *testing.T) {
 	}
 
 	result := s.v.ValidateResponse(resp, "example.com.", dns.TypeA)
-	// The RRSIG covers AAAA but there are no AAAA RRs, so it's skipped -> no valid RRSIG -> Indeterminate.
-	if result != Indeterminate {
-		t.Errorf("ValidateResponse with no matching RRs: got %v, want Indeterminate", result)
+	// The RRSIG covers AAAA but there are no AAAA RRs, so it's skipped -> nothing vouches for the A -> Bogus.
+	if result != Bogus {
+		t.Errorf("ValidateResponse with no matching RRs: got %v, want Bogus", result)
 	}
 }
 
@@ -1312,8 +1312,8 @@ func TestValidateResponse_OnlyRRSIG(t *testing.T) {
 	}
 
 	result := s.v.ValidateResponse(resp, "example.com.", dns.TypeA)
-	if result != Indeterminate {
-		t.Errorf("ValidateResponse with only RRSIG, no actual RRs: got %v, want Indeterminate", result)
+	if result != Bogus {
+		t.Errorf("ValidateResponse with only RRSIG, no actual RRs: got %v, want Bogus", result)
 	}
 }
 
@@ -1321,7 +1321,7 @@ func TestValidateResponse_ValidParsedRRSIGAppended(t *testing.T) {
 	// Test that successfully parsed RRSIG records are appended to the rrsigs list.
 	// Response with both a valid and an invalid RRSIG. The valid one covers AAAA
 	// (no actual AAAA records), so it gets skipped. The invalid one is also skipped.
-	// Net result: Indeterminate because the valid RRSIG has no matching RRs.
+	// Net result: Bogus because no signature covers the A RRset.
 	s := newFullTestSetup(t)
 
 	validRRSIG := &dns.RRSIGRecord{
@@ -1345,8 +1345,8 @@ func TestValidateResponse_ValidParsedRRSIGAppended(t *testing.T) {
 	}
 
 	result := s.v.ValidateResponse(resp, "example.com.", dns.TypeA)
-	if result != Indeterminate {
-		t.Errorf("got %v, want Indeterminate", result)
+	if result != Bogus {
+		t.Errorf("got %v, want Bogus", result)
 	}
 }
 

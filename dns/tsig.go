@@ -108,6 +108,14 @@ func (k TSIGKey) algorithm() string {
 	return strings.ToLower(strings.TrimSuffix(k.Algorithm, "."))
 }
 
+// Validate reports whether the key's algorithm is one this package can sign
+// and verify with, so configuration can be rejected at load time rather than
+// at the first transfer.
+func (k TSIGKey) Validate() error {
+	_, err := newHash(k.algorithm())
+	return err
+}
+
 // newHash returns the HMAC constructor for a TSIG algorithm name.
 //
 // HMAC-MD5 is absent on purpose; see the package comment.

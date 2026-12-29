@@ -3,7 +3,6 @@
 package web
 
 import (
-	"bufio"
 	"os"
 	"path/filepath"
 	"strconv"
@@ -14,25 +13,19 @@ import (
 
 func readSystemTotalMemoryBytes() uint64 {
 	var info unix.Sysinfo_t
-	if err := unix.Sysinfo(&info); err != nil {
-		return 0
-	}
+	_ = unix.Sysinfo(&info) // stays zero on error
 	return info.Totalram * uint64(info.Unit)
 }
 
 func readSystemFreeMemoryBytes() uint64 {
 	var info unix.Sysinfo_t
-	if err := unix.Sysinfo(&info); err != nil {
-		return 0
-	}
+	_ = unix.Sysinfo(&info) // stays zero on error
 	return info.Freeram * uint64(info.Unit)
 }
 
 func readSystemLoadAverages() (one float64, five float64, fifteen float64) {
 	var info unix.Sysinfo_t
-	if err := unix.Sysinfo(&info); err != nil {
-		return 0, 0, 0
-	}
+	_ = unix.Sysinfo(&info) // stays zero on error
 
 	// Linux sysinfo stores load averages as fixed-point values where
 	// 1.0 is represented as 65536.
@@ -60,39 +53,18 @@ func readDiskUsageBytes(path string) (total uint64, free uint64, targetPath stri
 }
 
 func readNetworkIOCounters() (rxBytes uint64, txBytes uint64, rxPackets uint64, txPackets uint64) {
-	f, err := os.Open("/proc/net/dev")
-	if err != nil {
-		return 0, 0, 0, 0
-	}
-	defer f.Close()
+	data, _ := os.ReadFile("/proc/net/dev") // no counters without it
+	return parseNetDev(string(data))
+}
 
-	scanner := bufio.NewScanner(f)
-	lineNo := 0
-	for scanner.Scan() {
-		lineNo++
-		// Skip headers.
-		if lineNo <= 2 {
-			continue
-		}
-
-		line := strings.TrimSpace(scanner.Text())
-		if line == "" {
-			continue
-		}
-
-		parts := strings.SplitN(line, ":", 2)
-		if len(parts) != 2 {
-			continue
-		}
-
-		iface := strings.TrimSpace(parts[0])
-		if iface == "lo" {
-			continue
-		}
-
-		fields := strings.Fields(parts[1])
+// parseNetDev sums the counters of every interface but lo. Lines that are not
+// "iface: 16 numbers", which includes the two header lines, are skipped.
+func parseNetDev(data string) (rxBytes uint64, txBytes uint64, rxPackets uint64, txPackets uint64) {
+	for _, line := range strings.Split(data, "\n") {
+		iface, counters, _ := strings.Cut(line, ":")
+		fields := strings.Fields(counters)
 		// rx bytes, packets ... then tx bytes, packets ...
-		if len(fields) < 10 {
+		if strings.TrimSpace(iface) == "lo" || len(fields) < 10 {
 			continue
 		}
 
@@ -109,6 +81,5 @@ func readNetworkIOCounters() (rxBytes uint64, txBytes uint64, rxPackets uint64, 
 		txBytes += txB
 		txPackets += txP
 	}
-
 	return rxBytes, txBytes, rxPackets, txPackets
 }

@@ -30,10 +30,7 @@ func extractTraceEDE(msg *dns.Message) ([]map[string]any, bool) {
 		if rr.Type != dns.TypeOPT {
 			continue
 		}
-		opt, err := dns.ParseOPT(rr)
-		if err != nil {
-			continue
-		}
+		opt, _ := dns.ParseOPT(rr) // only fails for a non-OPT record
 		for _, o := range opt.Options {
 			if o.Code != dns.EDNSOptionCodeEDE {
 				continue

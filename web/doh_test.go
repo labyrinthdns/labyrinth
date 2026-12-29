@@ -76,10 +76,7 @@ func testDoHServer(t *testing.T) *AdminServer {
 			QueryLogBuffer: 100,
 		},
 	}
-	srv, err := NewAdminServer(cfg, c, m, nil, logger, nil)
-	if err != nil {
-		t.Fatalf("NewAdminServer failed: %v", err)
-	}
+	srv := NewAdminServer(cfg, c, m, nil, logger, nil)
 	srv.SetDoHHandler(&echoHandler{})
 	srv.SetDoHEnabled(true)
 	return srv
@@ -248,10 +245,7 @@ func TestDoHCacheControl(t *testing.T) {
 			QueryLogBuffer: 100,
 		},
 	}
-	srv, err := NewAdminServer(cfg, c, m, nil, logger, nil)
-	if err != nil {
-		t.Fatalf("NewAdminServer failed: %v", err)
-	}
+	srv := NewAdminServer(cfg, c, m, nil, logger, nil)
 
 	// Custom handler that returns a response with TTL=300
 	handler := &ttlHandler{ttl: 300}
@@ -288,10 +282,7 @@ func TestDoHNotEnabled(t *testing.T) {
 			QueryLogBuffer: 100,
 		},
 	}
-	srv, err := NewAdminServer(cfg, c, m, nil, logger, nil)
-	if err != nil {
-		t.Fatalf("NewAdminServer failed: %v", err)
-	}
+	srv := NewAdminServer(cfg, c, m, nil, logger, nil)
 	// dohHandler is nil — DoH is not enabled
 
 	query := buildDNSQuery(0x4444)
