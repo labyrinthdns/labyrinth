@@ -378,6 +378,28 @@ func run() int {
 		go secondary.NewManager(res, staticZones, secondaryZones, catalogZones, logger).Run(ctx)
 	}
 
+	// Before anything can ask the resolver. This used to wait for root priming,
+	// and whatever was resolved until then went unvalidated into the cache for
+	// its full TTL. The validator needs no priming: it looks up its keys itself.
+	if cfg.Resolver.DNSSECEnabled {
+		res.EnableDNSSEC(logger)
+		res.SetDNSSECAllowSHA1(cfg.Resolver.DNSSECAllowSHA1)
+		// RFC 7646 Negative Trust Anchors. We surface the count and any
+		// parse failures so the operator can tell at startup whether
+		// their NTA list landed.
+		ntaFailed := res.SetDNSSECNegativeTrustAnchors(cfg.Resolver.DNSSECNegativeTrustAnchors)
+		for _, line := range ntaFailed {
+			logger.Warn("dnssec NTA entry rejected", "entry", line)
+		}
+		ntaActive := 0
+		if v := res.DNSSECValidator(); v != nil && v.NTAStore() != nil {
+			ntaActive = len(v.NTAStore().List())
+		}
+		logger.Info("DNSSEC validation enabled",
+			"allow_sha1", cfg.Resolver.DNSSECAllowSHA1,
+			"nta_count", ntaActive)
+	}
+
 	// NTA store cleanup. NTAStore.Cleanup existed since v0.6.x but was
 	// never wired up — expired NTAs stayed resident, consuming slots
 	// in the MaxNTAEntries=10000 cap (v0.7.61) even though they had no
@@ -386,8 +408,7 @@ func run() int {
 	// the cap permanently until the resolver is restarted — no admin
 	// API exists to batch-prune. The goroutine ticks every minute; it
 	// no-ops when DNSSEC is disabled or the NTA store has not been
-	// lazily created yet (the validator might come up later, after
-	// PrimeRootHints, and the store is created on first install).
+	// created yet (that happens on first install).
 	ticker := time.NewTicker(ntaCleanupInterval)
 	go func() {
 		defer ticker.Stop()
@@ -411,24 +432,6 @@ func run() int {
 			logger.Warn("root hint priming failed", "error", err)
 		} else {
 			res.PrimeCommonTLDs()
-		}
-		if cfg.Resolver.DNSSECEnabled {
-			res.EnableDNSSEC(logger)
-			res.SetDNSSECAllowSHA1(cfg.Resolver.DNSSECAllowSHA1)
-			// RFC 7646 Negative Trust Anchors. We surface the count and any
-			// parse failures so the operator can tell at startup whether
-			// their NTA list landed.
-			ntaFailed := res.SetDNSSECNegativeTrustAnchors(cfg.Resolver.DNSSECNegativeTrustAnchors)
-			for _, line := range ntaFailed {
-				logger.Warn("dnssec NTA entry rejected", "entry", line)
-			}
-			ntaActive := 0
-			if v := res.DNSSECValidator(); v != nil && v.NTAStore() != nil {
-				ntaActive = len(v.NTAStore().List())
-			}
-			logger.Info("DNSSEC validation enabled",
-				"allow_sha1", cfg.Resolver.DNSSECAllowSHA1,
-				"nta_count", ntaActive)
 		}
 		// Root hints auto-refresh (RFC 8109)
 		if cfg.Resolver.RootHintsRefresh > 0 {
