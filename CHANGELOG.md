@@ -34,6 +34,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Fixed
 - **A Bogus answer is asked again from other servers** (at most twice, then paused for 60 s per name) before it becomes SERVFAIL, like Unbound's `val-max-restart`. One stale server no longer breaks a healthy zone; live: 9.9.9.9.in-addr.arpa. [resolver/resolver.go](resolver/resolver.go), [resolver/bogus_retry_test.go](resolver/bogus_retry_test.go).
+- **Every response to an EDNS query carries an OPT record**, including FORMERR for a duplicate OPT, other plain errors and truncated answers (RFC 6891 §6.1.1, #97). [server/handler.go](server/handler.go), [server/rfc6891_error_opt_test.go](server/rfc6891_error_opt_test.go).
 - **DoQ delivers the answers in flight when a connection reaches its stream budget**, and a dead listener is reported instead of spinning. [server/doq.go](server/doq.go).
 - **`labyrinth daemon start` serves again**; it reported success and exited. [main_commands.go](main_commands.go).
 - **DoH3 works with auto-TLS.** [web/server.go](web/server.go).

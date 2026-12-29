@@ -703,11 +703,14 @@ func (h *MainHandler) Handle(query []byte, clientAddr net.Addr) (resp []byte, er
 		if err != nil || len(resp) == 0 {
 			return
 		}
+		stream := isStreamTransport(clientAddr)
+		resp = h.ensureOPT(resp, queryEDNS, stream) // before the options, so they join an OPT with the right DO bit
 		resp = h.decorateResponse(query, resp, queryEDNS, clientAddr)
 		// The decorator and the ECS/EDE appends in the body all run after the
 		// builders' maybeTruncateUDP, so re-apply the cap to the final bytes or
 		// a near-limit answer leaves above the client's EDNS buffer with TC=0.
-		resp = h.maybeTruncateUDP(resp, &dns.Message{EDNS0: queryEDNS}, isStreamTransport(clientAddr))
+		resp = h.maybeTruncateUDP(resp, &dns.Message{EDNS0: queryEDNS}, stream)
+		resp = h.ensureOPT(resp, queryEDNS, stream) // truncation drops it
 	}()
 
 	// Defence-in-depth: any panic that escapes from the resolver, the
@@ -1849,14 +1852,7 @@ func (h *MainHandler) maybeTruncateUDP(packed []byte, query *dns.Message, stream
 	if len(stream) > 0 && stream[0] {
 		return packed
 	}
-	const rfc6891MinUDPSize = 512
-	maxSize := rfc6891MinUDPSize
-	if query.EDNS0 != nil && int(query.EDNS0.UDPSize) >= rfc6891MinUDPSize {
-		maxSize = int(query.EDNS0.UDPSize)
-	}
-	if ceiling := int(h.advertisedUDPBufferSize()); maxSize > ceiling {
-		maxSize = ceiling
-	}
+	maxSize := h.udpResponseLimit(query.EDNS0)
 	if len(packed) <= maxSize {
 		return packed
 	}
@@ -1882,6 +1878,43 @@ func (h *MainHandler) maybeTruncateUDP(packed []byte, query *dns.Message, stream
 		binary.BigEndian.PutUint16(packed[4:6], 0) // QDCount = 0
 	}
 	return packed[:qEnd]
+}
+
+// udpResponseLimit is the largest UDP response the client can take: 512 octets,
+// or its EDNS buffer size up to our own.
+func (h *MainHandler) udpResponseLimit(edns *dns.EDNS0) int {
+	limit := 512
+	if edns != nil {
+		limit = max(limit, int(edns.UDPSize))
+	}
+	return min(limit, int(h.advertisedUDPBufferSize()))
+}
+
+// ensureOPT adds an empty OPT to a response that lacks one when the query
+// carried one. RFC 6891 §6.1.1 requires it on every response, errors and
+// truncated ones included: a client reads an error without OPT as "no EDNS
+// here" (§7). Responses with additional records got their OPT from the builder.
+func (h *MainHandler) ensureOPT(resp []byte, queryEDNS *dns.EDNS0, stream bool) []byte {
+	const optLen = 11
+	limit := 65535
+	if !stream {
+		limit = h.udpResponseLimit(queryEDNS)
+	}
+	if queryEDNS == nil || len(resp) < 12 || binary.BigEndian.Uint16(resp[10:12]) != 0 || len(resp)+optLen > limit {
+		return resp
+	}
+	out := make([]byte, len(resp), len(resp)+optLen)
+	copy(out, resp)
+	binary.BigEndian.PutUint16(out[10:12], 1)
+	out = append(out, 0) // root owner name
+	out = binary.BigEndian.AppendUint16(out, dns.TypeOPT)
+	out = binary.BigEndian.AppendUint16(out, h.advertisedUDPBufferSize())
+	var ttl uint32 // extended RCODE 0, version 0
+	if queryEDNS.DOFlag {
+		ttl = 1 << 15 // RFC 3225 §3: DO is copied
+	}
+	out = binary.BigEndian.AppendUint32(out, ttl)
+	return binary.BigEndian.AppendUint16(out, 0)
 }
 
 func (h *MainHandler) buildBlockedResponse(query *dns.Message, q dns.Question) ([]byte, error) {
