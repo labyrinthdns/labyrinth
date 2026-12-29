@@ -36,6 +36,9 @@ const (
 	infraEntryMaxAge     = time.Hour
 )
 
+// ntaCleanupInterval is a variable so tests need not wait it out.
+var ntaCleanupInterval = time.Minute
+
 func main() {
 	os.Exit(run())
 }
@@ -64,15 +67,28 @@ func run() int {
 	}
 
 	// Subcommands
+	startedByCommand := false // the PID file is already written then
 	if args := flag.Args(); len(args) > 0 {
 		switch args[0] {
 		case "version":
 			printVersion()
 			return 0
 		case "check":
-			_, err := config.Load(*configPath)
+			if _, err := config.Load(*configPath); err != nil {
+				fmt.Fprintf(os.Stderr, "config error: %v\n", err)
+				return 1
+			}
+			// Load tolerates bad values (they fall back to defaults) and a
+			// missing file (runs on defaults); check must not.
+			problems, err := config.Lint(*configPath)
 			if err != nil {
 				fmt.Fprintf(os.Stderr, "config error: %v\n", err)
+				return 1
+			}
+			if len(problems) > 0 {
+				for _, p := range problems {
+					fmt.Fprintf(os.Stderr, "config error: %s\n", p)
+				}
 				return 1
 			}
 			fmt.Println("configuration is valid")
@@ -99,7 +115,10 @@ func run() int {
 			fmt.Println(hash)
 			return 0
 		case "daemon":
-			return handleDaemonCommand(args[1:], *configPath)
+			if code := handleDaemonCommand(args[1:], *configPath); code != runAsDaemon {
+				return code
+			}
+			startedByCommand = true
 		default:
 			fmt.Fprintf(os.Stderr, "unknown command: %s\nUsage: labyrinth [flags] [check|version|hash|daemon]\n", args[0])
 			return 1
@@ -107,7 +126,7 @@ func run() int {
 	}
 
 	// Daemon mode
-	if *daemonMode {
+	if *daemonMode && !startedByCommand {
 		cfg, err := config.Load(*configPath)
 		if err != nil {
 			fmt.Fprintf(os.Stderr, "config load error in daemon mode: %v\n", err)
@@ -158,6 +177,11 @@ func run() int {
 
 	// Initialize logger
 	logger := applog.NewLogger(cfg.Logging.Level, cfg.Logging.Format)
+	if problems, err := config.Lint(*configPath); err == nil {
+		for _, p := range problems {
+			logger.Warn("config problem (setting ignored)", "detail", p)
+		}
+	}
 
 	// Initialize components
 	m := metrics.NewMetrics()
@@ -256,13 +280,10 @@ func run() int {
 	// shield against spoofed UDP queries. Strict mode (§5.4) is a
 	// further opt-in for hostile networks — refuses cookie-less UDP.
 	if cfg.Security.DNSCookies {
-		if err := handler.EnableCookies(); err != nil {
-			logger.Warn("could not enable DNS cookies", "error", err)
-		} else {
-			handler.SetCookiesEnforce(cfg.Security.DNSCookiesEnforce)
-			logger.Info("DNS cookies enabled",
-				"enforce_strict_udp", cfg.Security.DNSCookiesEnforce)
-		}
+		handler.EnableCookies()
+		handler.SetCookiesEnforce(cfg.Security.DNSCookiesEnforce)
+		logger.Info("DNS cookies enabled",
+			"enforce_strict_udp", cfg.Security.DNSCookiesEnforce)
 	}
 
 	// Security: advertise small EDNS0 buffer (RFC 9018 / DNS Flag Day 2020)
@@ -367,8 +388,8 @@ func run() int {
 	// no-ops when DNSSEC is disabled or the NTA store has not been
 	// lazily created yet (the validator might come up later, after
 	// PrimeRootHints, and the store is created on first install).
+	ticker := time.NewTicker(ntaCleanupInterval)
 	go func() {
-		ticker := time.NewTicker(time.Minute)
 		defer ticker.Stop()
 		for {
 			select {
@@ -415,11 +436,14 @@ func run() int {
 		}
 	}()
 
-	if err := startHTTPServicesFn(ctx, cfg, c, m, res, handler, logger, blocklistMgr, *configPath); err != nil {
+	autoTLS, err := startHTTPServicesFn(ctx, cfg, c, m, res, handler, logger, blocklistMgr, *configPath)
+	if err != nil {
 		return 1
 	}
 
-	errCh, err := startDNSServersFn(ctx, cfg, handler, logger)
+	// With web.auto_tls, DoT and DoQ share the ACME certificate instead of
+	// needing their own cert/key files.
+	errCh, err := startDNSServersFn(ctx, cfg, handler, logger, autoTLS)
 	if err != nil {
 		return 1
 	}
@@ -428,7 +452,7 @@ func run() int {
 	// same quic-go dependency already in go.mod.
 
 	// Setup SIGUSR1/SIGUSR2 handlers (Unix only, no-op on Windows)
-	setupUnixSignals(logger, c)
+	setupUnixSignals(ctx, logger, c)
 
 	logger.Info("labyrinth started",
 		"listen", cfg.Server.ListenAddr,
@@ -438,5 +462,5 @@ func run() int {
 		"qmin", cfg.Resolver.QMinEnabled,
 	)
 
-	return waitForShutdown(ctx, cancel, cfg, c, *daemonMode, errCh, logger)
+	return waitForShutdown(ctx, cancel, cfg, c, *daemonMode || startedByCommand, errCh, logger)
 }

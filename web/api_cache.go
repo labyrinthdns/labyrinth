@@ -251,18 +251,13 @@ func (s *AdminServer) fanoutCacheFlush() (int, int) {
 			continue
 		}
 		target := cacheFlushURL(peer)
-		if target == "" {
+		req, err := http.NewRequest(http.MethodPost, target, nil)
+		if target == "" || err != nil {
 			failCount++
 			s.logger.Warn("cluster peer has invalid api_base", "peer", peer.Name, "api_base", peer.APIBase)
 			continue
 		}
 
-		req, err := http.NewRequest(http.MethodPost, target, nil)
-		if err != nil {
-			failCount++
-			s.logger.Warn("failed to build cluster cache flush request", "peer", peer.Name, "error", err)
-			continue
-		}
 		req.Header.Set(clusterFanoutHeader, "1")
 		if strings.TrimSpace(peer.APIToken) != "" {
 			req.Header.Set("Authorization", "Bearer "+peer.APIToken)

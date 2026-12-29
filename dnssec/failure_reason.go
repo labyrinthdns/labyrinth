@@ -17,6 +17,8 @@ package dnssec
 //	ReasonRRSIGsMissing         → EDE 10 (RRSIGs Missing)
 //	ReasonUnsupportedDNSKEYAlgo → EDE  1 (Unsupported DNSKEY Algorithm)
 //	ReasonUnsupportedDSDigest   → EDE  2 (Unsupported DS Digest Type)
+//	ReasonChainUnavailable      → EDE  5 (DNSSEC Indeterminate)
+//	ReasonNSEC3Iterations       → EDE 27 (Unsupported NSEC3 Iterations Value)
 //	ReasonOther                 → EDE  6 (DNSSEC Bogus, generic)
 type FailureReason int
 
@@ -48,6 +50,12 @@ const (
 	// Insecure regardless of what the chain would have produced. The
 	// operator installed the NTA explicitly; this is the audit trail.
 	ReasonNTAOverride
+	// ReasonNSEC3Iterations — the parent's signed DS denial uses an NSEC3
+	// iteration count above MaxNSEC3Iterations.
+	ReasonNSEC3Iterations
+	// ReasonChainUnavailable — nothing authenticates the response and the
+	// DS/DNSKEY lookups that would show whether it must be signed failed.
+	ReasonChainUnavailable
 )
 
 // String returns a stable token for the reason — used in logs, metrics,
@@ -59,6 +67,10 @@ func (r FailureReason) String() string {
 		return "signature-expired"
 	case ReasonSignatureNotYetValid:
 		return "signature-not-yet-valid"
+	case ReasonChainUnavailable:
+		return "chain-unavailable"
+	case ReasonNSEC3Iterations:
+		return "nsec3-iterations"
 	case ReasonDNSKEYMissing:
 		return "dnskey-missing"
 	case ReasonNoMatchingDNSKEY:
@@ -94,6 +106,10 @@ func FailureReasonFromString(s string) FailureReason {
 		return ReasonNoMatchingDNSKEY
 	case "rrsigs-missing":
 		return ReasonRRSIGsMissing
+	case "chain-unavailable":
+		return ReasonChainUnavailable
+	case "nsec3-iterations":
+		return ReasonNSEC3Iterations
 	case "unsupported-dnskey-algo":
 		return ReasonUnsupportedDNSKEYAlgo
 	case "unsupported-ds-digest":

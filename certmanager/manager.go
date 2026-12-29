@@ -94,12 +94,10 @@ func (m *Manager) TLSConfig() *tls.Config {
 		if err != nil {
 			return nil, err
 		}
-		if cert != nil && cert.Leaf != nil {
+		// autocert always returns a certificate with Leaf populated: both
+		// its cache path (validCert) and its issuance path set it.
+		if cert.Leaf != nil {
 			m.publishLeaf(acm, cert.Leaf)
-		} else if cert != nil && len(cert.Certificate) > 0 {
-			if parsed, parseErr := x509.ParseCertificate(cert.Certificate[0]); parseErr == nil {
-				m.publishLeaf(acm, parsed)
-			}
 		}
 		return cert, nil
 	}
@@ -208,12 +206,13 @@ func InfoFromStatic(certFile, keyFile string) (*CertInfo, error) {
 	if err != nil {
 		return nil, fmt.Errorf("load certificate: %w", err)
 	}
-	if len(cert.Certificate) == 0 {
-		return nil, fmt.Errorf("no certificates found in %s", certFile)
-	}
-	leaf, err := x509.ParseCertificate(cert.Certificate[0])
-	if err != nil {
-		return nil, fmt.Errorf("parse certificate: %w", err)
+	// LoadX509KeyPair has already required at least one certificate and
+	// parsed the first one to match it against the key; since Go 1.23 it
+	// also keeps that parse in Leaf. Only GODEBUG=x509keypairleaf=0 leaves
+	// Leaf nil, and then the re-parse cannot fail.
+	leaf := cert.Leaf
+	if leaf == nil {
+		leaf, _ = x509.ParseCertificate(cert.Certificate[0])
 	}
 
 	return &CertInfo{

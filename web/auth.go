@@ -22,25 +22,11 @@ import (
 // jwtHeader is the fixed JWT header for HS256.
 var jwtHeaderB64 = base64.RawURLEncoding.EncodeToString([]byte(`{"alg":"HS256","typ":"JWT"}`))
 
-// dummyBcryptHash is a precomputed bcrypt hash used for constant-time
-// comparison when the supplied username does not match the configured one.
-// It is generated once at package init so unknown-user login attempts run
-// the same bcrypt work as known-user attempts (defeats username enumeration
-// via response-time side channel).
-var dummyBcryptHash []byte
-
-func init() {
-	// Cost 10 matches bcrypt.DefaultCost; a constant placeholder password is
-	// fine because the resulting hash is only used as a timing absorber.
-	h, err := bcrypt.GenerateFromPassword([]byte("labyrinth-timing-absorber"), bcrypt.DefaultCost)
-	if err != nil {
-		// Generating a bcrypt hash with a constant input cannot realistically
-		// fail; if it does the security posture of the binary is degraded so
-		// fail loudly rather than ship a vulnerable login path.
-		panic("web: failed to precompute dummy bcrypt hash: " + err.Error())
-	}
-	dummyBcryptHash = h
-}
+// dummyBcryptHash is the bcrypt hash (cost 10, as bcrypt.DefaultCost) of a
+// placeholder. It is compared when the supplied username does not match the
+// configured one, so unknown-user login attempts run the same bcrypt work as
+// known-user attempts (defeats username enumeration via response time).
+const dummyBcryptHash = "$2a$10$lAdUHThDHd7KiA..SUGGo.2LxM.l5VcGc7K5zmSvGmN/UzvaBQoNi"
 
 type jwtPayload struct {
 	Sub string `json:"sub"`
@@ -77,12 +63,10 @@ func authCookie(r *http.Request, value string, maxAge int) *http.Cookie {
 
 // generateJWT creates a JWT token with a 24-hour expiry using HMAC-SHA256.
 // It generates a unique jti for each token to support revocation.
-func generateJWT(username string, secret []byte) (string, error) {
+func generateJWT(username string, secret []byte) string {
 	now := time.Now().Unix()
 	jtiBytes := make([]byte, 16)
-	if _, err := rand.Read(jtiBytes); err != nil {
-		return "", fmt.Errorf("failed to generate jti: %w", err)
-	}
+	rand.Read(jtiBytes) // never returns an error (Go 1.24+)
 	payload := jwtPayload{
 		Sub: username,
 		Iat: now,
@@ -90,10 +74,7 @@ func generateJWT(username string, secret []byte) (string, error) {
 		Jti: base64.RawURLEncoding.EncodeToString(jtiBytes),
 	}
 
-	payloadJSON, err := json.Marshal(payload)
-	if err != nil {
-		return "", fmt.Errorf("marshal payload: %w", err)
-	}
+	payloadJSON, _ := json.Marshal(payload) // strings and ints: cannot fail
 
 	payloadB64 := base64.RawURLEncoding.EncodeToString(payloadJSON)
 	signingInput := jwtHeaderB64 + "." + payloadB64
@@ -103,7 +84,7 @@ func generateJWT(username string, secret []byte) (string, error) {
 	sig := mac.Sum(nil)
 	sigB64 := base64.RawURLEncoding.EncodeToString(sig)
 
-	return signingInput + "." + sigB64, nil
+	return signingInput + "." + sigB64
 }
 
 // validateJWT verifies a JWT token and returns the username (sub) claim.
@@ -228,10 +209,7 @@ func HashPassword(password string) (string, error) {
 		return "", err
 	}
 	hash, err := bcrypt.GenerateFromPassword([]byte(password), bcrypt.DefaultCost)
-	if err != nil {
-		return "", err
-	}
-	return string(hash), nil
+	return string(hash), err
 }
 
 // checkPassword verifies a plaintext password against a bcrypt hash.
@@ -288,7 +266,7 @@ func (s *AdminServer) handleLogin(w http.ResponseWriter, r *http.Request) {
 	userMatch := subtle.ConstantTimeCompare([]byte(req.Username), []byte(cfgUser)) == 1
 	hashToCheck := cfgHash
 	if !userMatch || hashToCheck == "" {
-		hashToCheck = string(dummyBcryptHash)
+		hashToCheck = dummyBcryptHash
 	}
 	passMatch := checkPassword(req.Password, hashToCheck)
 
@@ -300,11 +278,7 @@ func (s *AdminServer) handleLogin(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	token, err := generateJWT(req.Username, *s.jwtSecret.Load())
-	if err != nil {
-		jsonResponse(w, http.StatusInternalServerError, map[string]string{"error": "failed to generate token"})
-		return
-	}
+	token := generateJWT(req.Username, *s.jwtSecret.Load())
 
 	if s.loginLimiter != nil {
 		s.loginLimiter.recordSuccess(clientIP)
@@ -405,38 +379,18 @@ func (s *AdminServer) handleChangePassword(w http.ResponseWriter, r *http.Reques
 		return
 	}
 
-	// Validate new password
-	if err := ValidatePassword(req.NewPassword); err != nil {
+	// Validate and hash the new password
+	newHash, err := HashPassword(req.NewPassword)
+	if err != nil {
 		jsonResponse(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
 		return
 	}
 
-	// Hash new password
-	newHash, err := HashPassword(req.NewPassword)
-	if err != nil {
-		jsonResponse(w, http.StatusInternalServerError, map[string]string{"error": "failed to hash password"})
-		return
-	}
-
 	// Rotate JWT secret to invalidate all outstanding tokens (M-1 fix).
-	// Mint the replacement token before publishing any state so an entropy
-	// failure cannot leave the browser logged out after a successful change.
 	// Clear revocation blocklist after publication — the new secret supersedes it.
 	newSecret := make([]byte, 32)
-	if _, err := rand.Read(newSecret); err != nil {
-		// crypto/rand failure is fatal — abort the entire password change
-		// rather than leave an inconsistent state where the password is
-		// rotated but existing JWTs remain valid.
-		s.logger.Error("failed to rotate JWT secret during password change", "error", err)
-		jsonResponse(w, http.StatusInternalServerError, map[string]string{"error": "failed to rotate session secret; password not changed"})
-		return
-	}
-	replacementToken, err := generateJWT(curCfg.Web.Auth.Username, newSecret)
-	if err != nil {
-		s.logger.Error("failed to mint replacement JWT during password change", "error", err)
-		jsonResponse(w, http.StatusInternalServerError, map[string]string{"error": "failed to rotate session secret; password not changed"})
-		return
-	}
+	rand.Read(newSecret) // never returns an error (Go 1.24+)
+	replacementToken := generateJWT(curCfg.Web.Auth.Username, newSecret)
 	s.jwtSecret.Store(&newSecret)
 	s.revokedTokens.Range(func(k, _ any) bool {
 		s.revokedTokens.Delete(k)

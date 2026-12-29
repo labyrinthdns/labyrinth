@@ -5,7 +5,6 @@ import (
 	"crypto/subtle"
 	"encoding/binary"
 	"errors"
-	"fmt"
 	"log/slog"
 	"net"
 	"strings"
@@ -15,6 +14,7 @@ import (
 
 	"github.com/labyrinthdns/labyrinth/cache"
 	"github.com/labyrinthdns/labyrinth/dns"
+	"github.com/labyrinthdns/labyrinth/dnssec"
 	"github.com/labyrinthdns/labyrinth/internal/pool"
 	"github.com/labyrinthdns/labyrinth/metrics"
 	"github.com/labyrinthdns/labyrinth/resolver"
@@ -32,9 +32,16 @@ type Handler interface {
 	Handle(query []byte, clientAddr net.Addr) ([]byte, error)
 }
 
+// queryResolver is the part of *resolver.Resolver the handler uses.
+type queryResolver interface {
+	ResolveWithECSAndCD(name string, qtype, qclass uint16, clientECS *dns.ECSOption, cd bool) (*resolver.ResolveResult, error)
+	DNSSECValidator() *dnssec.Validator
+	DNS64Prefix() (net.IPNet, bool)
+}
+
 // MainHandler ties together parsing, resolution, and response assembly.
 type MainHandler struct {
-	resolver    *resolver.Resolver
+	resolver    queryResolver // nil when built without a resolver
 	cache       *cache.Cache
 	limiter     *security.RateLimiter
 	rrl         *security.RRL
@@ -203,15 +210,18 @@ func NewMainHandler(
 	m *metrics.Metrics,
 	logger *slog.Logger,
 ) *MainHandler {
-	return &MainHandler{
-		resolver: res,
-		cache:    c,
-		limiter:  rl,
-		rrl:      rrl,
-		acl:      acl,
-		metrics:  m,
-		logger:   logger,
+	h := &MainHandler{
+		cache:   c,
+		limiter: rl,
+		rrl:     rrl,
+		acl:     acl,
+		metrics: m,
+		logger:  logger,
 	}
+	if res != nil { // keep the interface nil for a nil *Resolver
+		h.resolver = res
+	}
+	return h
 }
 
 // SetCookiesEnforce toggles RFC 7873 §5.4 strict mode: cookie-less UDP
@@ -226,23 +236,14 @@ func (h *MainHandler) CookiesEnforce() bool {
 	return h.cookiesEnforce
 }
 
-// EnableCookies enables DNS cookie support (RFC 7873).
-// A random 16-byte server secret is generated at startup. M-6: if the OS
-// RNG fails we refuse to enable cookies rather than fall back to a public
-// literal (which would defeat the anti-spoofing property entirely).
-func (h *MainHandler) EnableCookies() error {
+// EnableCookies enables DNS cookie support (RFC 7873) with a random 16-byte
+// server secret. crypto/rand.Read never returns an error (since Go 1.24 it
+// aborts the program instead), so a guessable secret can never be installed.
+func (h *MainHandler) EnableCookies() {
 	secret := make([]byte, 16)
-	if _, err := rand.Read(secret); err != nil {
-		h.cookiesEnabled = false
-		h.cookieSecret = nil
-		if h.logger != nil {
-			h.logger.Error("DNS cookies disabled: failed to generate server secret", "error", err)
-		}
-		return fmt.Errorf("dns cookies: secret generation failed: %w", err)
-	}
+	rand.Read(secret)
 	h.cookiesEnabled = true
 	h.cookieSecret = secret
-	return nil
 }
 
 // EnableCookiesWithSecret enables DNS cookies with a specific secret (for testing).
@@ -261,20 +262,13 @@ func (h *MainHandler) EnableCookiesWithSecret(secret []byte) {
 // would force every active client through a BADCOOKIE round-trip,
 // turning a routine operational action into a service blip.
 //
-// Returns the error from the OS RNG; on error the existing secrets
-// are left intact (better to keep using a known-good secret than
-// land on an all-zero replacement).
+// Returns an error when cookies are disabled.
 func (h *MainHandler) RotateCookieSecret() error {
 	if !h.cookiesEnabled {
 		return errors.New("cookies disabled — cannot rotate secret")
 	}
 	fresh := make([]byte, 16)
-	if _, err := rand.Read(fresh); err != nil {
-		if h.logger != nil {
-			h.logger.Error("cookie secret rotation aborted: RNG failed", "error", err)
-		}
-		return fmt.Errorf("cookie rotation: RNG: %w", err)
-	}
+	rand.Read(fresh) // never returns an error, see EnableCookies
 	// Cookies live one hour (RFC 9018 §4.3); the previous secret only
 	// needs to remain usable for that long.
 	graceUntil := time.Unix(int64(nowFunc()), 0).Add(time.Hour)
@@ -353,18 +347,13 @@ func (h *MainHandler) buildOutboundECS(opt *dns.EDNS0) *dns.ECSOption {
 	if maxV6 <= 0 || maxV6 > 128 {
 		maxV6 = 56
 	}
+	ceiling := maxV4
+	if clientECS.Family == 2 { // ParseECS only accepts 1 (IPv4) and 2 (IPv6)
+		ceiling = maxV6
+	}
 	src := clientECS.SourcePrefixLen
-	switch clientECS.Family {
-	case 1: // IPv4
-		if int(src) > maxV4 {
-			src = uint8(maxV4)
-		}
-	case 2: // IPv6
-		if int(src) > maxV6 {
-			src = uint8(maxV6)
-		}
-	default:
-		return nil // unknown family — strip
+	if int(src) > ceiling {
+		src = uint8(ceiling)
 	}
 
 	out := dns.ECSOption{
@@ -917,44 +906,42 @@ func (h *MainHandler) Handle(query []byte, clientAddr net.Addr) (resp []byte, er
 		return h.buildError(query, dns.RCodeRefused)
 	}
 
+	// answerLocally finishes a query answered from this resolver's own
+	// configuration rather than from cache or recursion.
+	answerLocally := func(resp []byte, err error, rcode, logMsg string, cached bool) ([]byte, error) {
+		if err != nil {
+			// Too large to encode: a configuration problem, not the client's.
+			// Tell it so rather than leave it to time out.
+			h.logger.Error("failed to build local answer", "qname", q.Name, "qtype", qtypeStr, "error", err)
+			h.metrics.IncResponses("SERVFAIL")
+			return h.buildError(query, dns.RCodeServFail)
+		}
+		duration := time.Since(start)
+		h.metrics.ObserveQueryDuration(duration)
+		h.metrics.IncResponses(rcode)
+		h.logger.Debug(logMsg, "client", clientIP, "qname", q.Name, "qtype", qtypeStr)
+		if h.OnQuery != nil {
+			h.OnQuery(clientIP, q.Name, qtypeStr, rcode, cached, float64(duration.Microseconds())/1000.0)
+		}
+		return resp, nil
+	}
+
 	// 2.5 Blocklist check
 	if h.blocklist != nil && h.blocklist.IsBlocked(q.Name) {
 		h.metrics.IncBlockedQueries()
 		resp, err := h.buildBlockedResponse(msg, q)
-		if err != nil {
-			return nil, err
-		}
 		// Add EDE "Blocked" (RFC 8914, info code 15) if client supports EDNS0
-		if msg.EDNS0 != nil {
+		if err == nil && msg.EDNS0 != nil {
 			resp = h.addEDEToRawResponse(resp, dns.EDECodeBlocked, "blocked")
 		}
-		duration := time.Since(start)
-		h.metrics.ObserveQueryDuration(duration)
-		h.metrics.IncResponses("BLOCKED")
-		durationMs := float64(duration.Microseconds()) / 1000.0
-		h.logger.Debug("query_blocked", "client", clientIP, "qname", q.Name, "qtype", qtypeStr)
-		if h.OnQuery != nil {
-			h.OnQuery(clientIP, q.Name, qtypeStr, "BLOCKED", true, durationMs)
-		}
-		return resp, nil
+		return answerLocally(resp, err, "BLOCKED", "query_blocked", true)
 	}
 
 	// 2.6 Minimal ANY response (RFC 8482): return synthetic HINFO instead
 	// of resolving, to prevent DNS amplification via ANY queries.
 	if q.Type == dns.TypeANY {
 		resp, err := h.buildMinimalANYResponse(msg, q, isStream)
-		if err != nil {
-			return nil, err
-		}
-		duration := time.Since(start)
-		h.metrics.ObserveQueryDuration(duration)
-		h.metrics.IncResponses("NOERROR")
-		durationMs := float64(duration.Microseconds()) / 1000.0
-		h.logger.Debug("minimal_any_response", "client", clientIP, "qname", q.Name)
-		if h.OnQuery != nil {
-			h.OnQuery(clientIP, q.Name, qtypeStr, "NOERROR", false, durationMs)
-		}
-		return resp, nil
+		return answerLocally(resp, err, "NOERROR", "minimal_any_response", false)
 	}
 
 	// 2.65 RFC 9462 Discovery of Designated Resolvers. `_dns.resolver.arpa`
@@ -965,18 +952,7 @@ func (h *MainHandler) Handle(query []byte, clientAddr net.Addr) (resp []byte, er
 	// unauthenticated over plaintext is sound.
 	if dns.IsDDRQuery(q.Name, q.Type) {
 		resp, err := h.buildDDRResponse(msg, q, isStream)
-		if err != nil {
-			return nil, err
-		}
-		duration := time.Since(start)
-		h.metrics.ObserveQueryDuration(duration)
-		h.metrics.IncResponses("NOERROR")
-		durationMs := float64(duration.Microseconds()) / 1000.0
-		h.logger.Debug("ddr_response", "client", clientIP, "qname", q.Name)
-		if h.OnQuery != nil {
-			h.OnQuery(clientIP, q.Name, qtypeStr, "NOERROR", false, durationMs)
-		}
-		return resp, nil
+		return answerLocally(resp, err, "NOERROR", "ddr_response", false)
 	}
 
 	// 2.66 RFC 9606 RESINFO. A client that has just learned our name from a
@@ -986,18 +962,7 @@ func (h *MainHandler) Handle(query []byte, clientAddr net.Addr) (resp []byte, er
 	// name only; RESINFO for anything else is an ordinary lookup.
 	if q.Type == dns.TypeRESINFO && h.isOwnDesignatedName(q.Name) {
 		resp, err := h.buildRESINFOResponse(msg, q, isStream)
-		if err != nil {
-			return nil, err
-		}
-		duration := time.Since(start)
-		h.metrics.ObserveQueryDuration(duration)
-		h.metrics.IncResponses("NOERROR")
-		durationMs := float64(duration.Microseconds()) / 1000.0
-		h.logger.Debug("resinfo_response", "client", clientIP, "qname", q.Name)
-		if h.OnQuery != nil {
-			h.OnQuery(clientIP, q.Name, qtypeStr, "NOERROR", false, durationMs)
-		}
-		return resp, nil
+		return answerLocally(resp, err, "NOERROR", "resinfo_response", false)
 	}
 
 	bypassCache := h.shouldBypassCache(clientIP)
@@ -1233,18 +1198,12 @@ func (h *MainHandler) Handle(query []byte, clientAddr net.Addr) (resp []byte, er
 		// of a CNAME chain under SERVFAIL and cached the failure, which then
 		// answered later CD=1 clients with SERVFAIL rather than the data.
 		if result != nil && result.DNSSECStatus == "bogus" && !msg.Header.CD() {
-			var bogusResp []byte
-			var buildErr error
+			h.metrics.IncResponses("SERVFAIL")
 			if msg.EDNS0 != nil {
 				edeCode, edeText := dns.BogusReasonToEDE(result.DNSSECReason)
-				bogusResp, buildErr = h.buildErrorWithEDE(query, dns.RCodeServFail, edeCode, edeText)
-			} else {
-				bogusResp, buildErr = h.buildError(query, dns.RCodeServFail)
+				return h.buildErrorWithEDE(query, dns.RCodeServFail, edeCode, edeText)
 			}
-			if buildErr == nil {
-				h.metrics.IncResponses("SERVFAIL")
-				return bogusResp, nil
-			}
+			return h.buildError(query, dns.RCodeServFail)
 		}
 		if err != nil {
 			h.metrics.IncResponses("SERVFAIL")
@@ -1259,10 +1218,7 @@ func (h *MainHandler) Handle(query []byte, clientAddr net.Addr) (resp []byte, er
 				h.cache.StoreFailure(q.Name, q.Type, q.Class, cache.DefaultFailureTTL)
 			}
 			if msg.EDNS0 != nil {
-				resp, buildErr := h.buildErrorWithEDE(query, dns.RCodeServFail, dns.EDECodeNetworkError, err.Error())
-				if buildErr == nil {
-					return resp, nil
-				}
+				return h.buildErrorWithEDE(query, dns.RCodeServFail, dns.EDECodeNetworkError, err.Error())
 			}
 			return h.buildError(query, dns.RCodeServFail)
 		}
@@ -1348,7 +1304,10 @@ func (h *MainHandler) Handle(query []byte, clientAddr net.Addr) (resp []byte, er
 
 	resp, buildErr := h.buildResponse(msg, result, isStream)
 	if buildErr != nil {
-		return nil, buildErr
+		// The answer does not fit a 64 KiB DNS message. Returning the error
+		// would make every transport drop the query silently.
+		h.logger.Error("failed to build response", "qname", q.Name, "qtype", qtypeStr, "error", buildErr)
+		return h.buildError(query, dns.RCodeServFail)
 	}
 
 	// RFC 7871 §7.2.1: if the client signalled ECS, echo back our derived
@@ -1426,73 +1385,68 @@ func (h *MainHandler) Handle(query []byte, clientAddr net.Addr) (resp []byte, er
 	return resp, nil
 }
 
+// buildError adapts errorResponse to the ([]byte, error) shape Handle returns.
 func (h *MainHandler) buildError(query []byte, rcode uint8) ([]byte, error) {
+	return errorResponse(query, rcode), nil
+}
+
+// errorResponse builds a header + question reply to query carrying rcode. The
+// result is freshly allocated and owned by the caller.
+//
+// It is sized from the query rather than taken from the 4 KiB buffer pool: a
+// query on a stream transport (TCP, DoT, DoH, DoQ) can be up to 64 KiB, and a
+// question section longer than the pooled buffer used to panic here. Handle's
+// recovery path calls this same function, so the second panic escaped to the
+// transport and a single query could take the process down.
+func errorResponse(query []byte, rcode uint8) []byte {
 	if len(query) < 12 {
 		// Minimal header-only error response
 		buf := make([]byte, 12)
 		flags := dns.NewFlagBuilder().SetQR(true).SetRA(true).SetRCODE(rcode).Build()
 		binary.BigEndian.PutUint16(buf[2:4], flags)
-		return buf, nil
+		return buf
 	}
 
-	// H-5: this function previously did `defer pool.PutBuffer(bufPtr)`
-	// and returned `buf[:N]` — a slice into the pooled buffer that the
-	// caller continues using after the defer fires. We now copy before
-	// release so the caller owns its bytes.
-	bufPtr := pool.GetBuffer()
-	buf := *bufPtr
-	copy(buf, query[:12])
+	// Echo the question section intact, or not at all when it is malformed:
+	// QDCOUNT must match what follows or the reply is malformed as well.
+	end := 12
+	qdcount := binary.BigEndian.Uint16(query[4:6])
+	for i := 0; i < int(qdcount); i++ {
+		_, next, err := dns.DecodeName(query, end)
+		if err != nil || next+4 > len(query) {
+			end, qdcount = 12, 0
+			break
+		}
+		end = next + 4 // QTYPE + QCLASS
+	}
+	out := append([]byte(nil), query[:end]...)
+	binary.BigEndian.PutUint16(out[4:6], qdcount)
 
 	// Set flags: QR=1, RA=1, RCODE. Opcode, RD and CD are echoed from the
 	// query (RFC 1035 §4.1.1, RFC 4035 §3.2.2); AA, TC, Z and AD are not.
 	// An echoed AD made a SERVFAIL for a Bogus name claim authenticated
 	// data whenever the client set AD in its query (RFC 6840 §5.8).
-	flags := binary.BigEndian.Uint16(buf[2:4])
+	flags := binary.BigEndian.Uint16(out[2:4])
 	flags &^= 1<<10 | 1<<9 | 1<<6 | 1<<5 // AA, TC, Z, AD
 	flags |= 1 << 15                     // QR
 	flags |= 1 << 7                      // RA
 	flags = (flags & 0xFFF0) | uint16(rcode)
-	binary.BigEndian.PutUint16(buf[2:4], flags)
+	binary.BigEndian.PutUint16(out[2:4], flags)
 
 	// Zero answer/authority/additional counts
-	binary.BigEndian.PutUint16(buf[6:8], 0)
-	binary.BigEndian.PutUint16(buf[8:10], 0)
-	binary.BigEndian.PutUint16(buf[10:12], 0)
-
-	// Keep question section intact
-	offset := 12
-	qdcount := binary.BigEndian.Uint16(query[4:6])
-	for i := 0; i < int(qdcount) && offset < len(query); i++ {
-		_, newOffset, err := dns.DecodeName(query, offset)
-		if err != nil {
-			out := append([]byte(nil), buf[:12]...)
-			pool.PutBuffer(bufPtr)
-			return out, nil
-		}
-		offset = newOffset + 4
-	}
-
-	if offset > len(query) {
-		offset = len(query)
-	}
-	copy(buf[12:], query[12:offset])
-	out := append([]byte(nil), buf[:offset]...)
-	pool.PutBuffer(bufPtr)
-	return out, nil
+	binary.BigEndian.PutUint16(out[6:8], 0)
+	binary.BigEndian.PutUint16(out[8:10], 0)
+	binary.BigEndian.PutUint16(out[10:12], 0)
+	return out
 }
 
 // buildSlipResponse creates a minimal response with TC=1 (truncated) to force
 // the client to retry over TCP. Used by RRL slip to rate-limit without dropping.
 func (h *MainHandler) buildSlipResponse(query []byte) ([]byte, error) {
-	resp, err := h.buildError(query, dns.RCodeNoError)
-	if err != nil {
-		return nil, err
-	}
-	if len(resp) >= 4 {
-		flags := binary.BigEndian.Uint16(resp[2:4])
-		flags |= 1 << 9 // TC bit
-		binary.BigEndian.PutUint16(resp[2:4], flags)
-	}
+	resp := errorResponse(query, dns.RCodeNoError)
+	flags := binary.BigEndian.Uint16(resp[2:4])
+	flags |= 1 << 9 // TC bit
+	binary.BigEndian.PutUint16(resp[2:4], flags)
 	return resp, nil
 }
 
@@ -1990,10 +1944,7 @@ func (h *MainHandler) buildBlockedResponse(query *dns.Message, q dns.Question) (
 // clientCookie may be nil; in that case the response carries no cookie
 // option (the client never identified itself with one).
 func (h *MainHandler) buildBadCookieResponse(query []byte, clientCookie []byte, clientIP string) ([]byte, error) {
-	resp, err := h.buildError(query, dns.RCodeBadCookie&0x0F) // low 4 bits = 7
-	if err != nil {
-		return nil, err
-	}
+	resp := errorResponse(query, dns.RCodeBadCookie&0x0F) // low 4 bits = 7
 	msg, err := dns.Unpack(resp)
 	if err != nil {
 		return resp, nil //nolint:nilerr // fall back rather than mask
@@ -2032,10 +1983,7 @@ func (h *MainHandler) buildBadCookieResponse(query []byte, clientCookie []byte, 
 // so the requester can downgrade. The OPT MUST be present per the RFC —
 // without it, the BADVERS extended RCODE has no place to live.
 func (h *MainHandler) buildBadVersResponse(query []byte) ([]byte, error) {
-	resp, err := h.buildError(query, dns.RCodeNoError)
-	if err != nil {
-		return nil, err
-	}
+	resp := errorResponse(query, dns.RCodeNoError)
 	msg, err := dns.Unpack(resp)
 	if err != nil {
 		return resp, nil //nolint:nilerr // fall back rather than mask
@@ -2079,10 +2027,7 @@ func (h *MainHandler) buildErrorWithEDE(query []byte, rcode uint8, edeCode uint1
 		h.metrics.IncEDE(edeCode)
 	}
 
-	resp, err := h.buildError(query, rcode)
-	if err != nil {
-		return nil, err
-	}
+	resp := errorResponse(query, rcode)
 
 	// Parse, add EDE OPT, re-pack
 	msg, parseErr := dns.Unpack(resp)
@@ -2158,10 +2103,7 @@ func responseHasEDNSOption(resp []byte, code uint16) bool {
 		if msg.Additional[i].Type != dns.TypeOPT {
 			continue
 		}
-		edns, perr := dns.ParseOPT(&msg.Additional[i])
-		if perr != nil {
-			return false
-		}
+		edns, _ := dns.ParseOPT(&msg.Additional[i]) // only fails for a non-OPT record
 		for _, o := range edns.Options {
 			if o.Code == code {
 				return true

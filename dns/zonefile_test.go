@@ -197,9 +197,13 @@ func mustContain(t *testing.T, haystack, needle string) {
 // in the order serial, refresh, retry, expire, minimum (RFC 1035 §3.3.13).
 func buildSOA(t *testing.T, mname, rname string, serial, refresh, retry, expire, minimum uint32) []byte {
 	t.Helper()
-	out := []byte{}
-	out = appendName(out, mname)
-	out = appendName(out, rname)
+	out, err := appendName(nil, mname)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if out, err = appendName(out, rname); err != nil {
+		t.Fatal(err)
+	}
 	for _, v := range []uint32{serial, refresh, retry, expire, minimum} {
 		out = append(out, byte(v>>24), byte(v>>16), byte(v>>8), byte(v))
 	}

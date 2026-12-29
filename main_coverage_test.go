@@ -88,8 +88,24 @@ func TestRun_Subcommands(t *testing.T) {
 	if got := runWithArgs([]string{"labyrinth", "version"}); got != 0 {
 		t.Fatalf("version command exit code = %d, want 0", got)
 	}
-	if got := runWithArgs([]string{"labyrinth", "-config", tempCfg, "check"}); got != 0 {
-		t.Fatalf("check command exit code = %d, want 0", got)
+	// check is strict: a config path that does not exist is an error, even
+	// though the server itself would start on defaults.
+	if got := runWithArgs([]string{"labyrinth", "-config", tempCfg, "check"}); got != 1 {
+		t.Fatalf("check on missing file exit code = %d, want 1", got)
+	}
+	validCfg := filepath.Join(t.TempDir(), "ok.yaml")
+	if err := os.WriteFile(validCfg, []byte("server:\n  listen_addr: \"127.0.0.1:53\"\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if got := runWithArgs([]string{"labyrinth", "-config", validCfg, "check"}); got != 0 {
+		t.Fatalf("check on valid file exit code = %d, want 0", got)
+	}
+	badCfg := filepath.Join(t.TempDir(), "bad.yaml")
+	if err := os.WriteFile(badCfg, []byte("cache:\n  max_entries: lots\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if got := runWithArgs([]string{"labyrinth", "-config", badCfg, "check"}); got != 1 {
+		t.Fatalf("check on bad value exit code = %d, want 1", got)
 	}
 	if got := runWithArgs([]string{"labyrinth", "hash"}); got != 1 {
 		t.Fatalf("hash missing arg exit code = %d, want 1", got)
@@ -280,8 +296,8 @@ cache:
 		t.Fatalf("write config: %v", err)
 	}
 
-	startHTTPServicesFn = func(context.Context, *config.Config, *cache.Cache, *metrics.Metrics, *resolver.Resolver, *server.MainHandler, *slog.Logger, *blocklist.Manager, string) error {
-		return errors.New("http services failed")
+	startHTTPServicesFn = func(context.Context, *config.Config, *cache.Cache, *metrics.Metrics, *resolver.Resolver, *server.MainHandler, *slog.Logger, *blocklist.Manager, string) (*tls.Config, error) {
+		return nil, errors.New("http services failed")
 	}
 	startDNSServersFn = func(context.Context, *config.Config, *server.MainHandler, *slog.Logger, ...*tls.Config) (chan error, error) {
 		t.Fatalf("startDNSServers should not be called when startHTTPServices fails")
@@ -559,8 +575,8 @@ daemon:
 	daemonizeProcess = func(string) (bool, error) {
 		return true, nil
 	}
-	if got := handleDaemonCommand([]string{"start"}, cfgPath); got != 0 {
-		t.Fatalf("start child exit code = %d, want 0", got)
+	if got := handleDaemonCommand([]string{"start"}, cfgPath); got != runAsDaemon {
+		t.Fatalf("start child = %d, want runAsDaemon", got)
 	}
 
 	// stop -> success and error
@@ -698,7 +714,7 @@ func TestRuntimeHelpers_ErrorAndFallbackPaths(t *testing.T) {
 			MetricsAddr: "127.0.0.1:bad",
 		},
 	}
-	if err := startHTTPServices(context.Background(), cfg, c, m, res, handler, logger, nil, ""); err != nil {
+	if _, err := startHTTPServices(context.Background(), cfg, c, m, res, handler, logger, nil, ""); err != nil {
 		t.Fatalf("startHTTPServices unexpected error: %v", err)
 	}
 
@@ -719,7 +735,7 @@ func TestRuntimeHelpers_ErrorAndFallbackPaths(t *testing.T) {
 	}
 
 	// Windows no-op signal setup should be callable.
-	setupUnixSignals(logger, c)
+	setupUnixSignals(t.Context(), logger, c)
 }
 
 func TestRuntimeHelpers_SuccessPaths(t *testing.T) {
@@ -749,7 +765,7 @@ func TestRuntimeHelpers_SuccessPaths(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 
-	if err := startHTTPServices(ctx, cfg, c, m, res, handler, logger, nil, ""); err != nil {
+	if _, err := startHTTPServices(ctx, cfg, c, m, res, handler, logger, nil, ""); err != nil {
 		t.Fatalf("startHTTPServices web-enabled unexpected error: %v", err)
 	}
 
@@ -800,7 +816,7 @@ func TestStartHTTPServices_LegacyMetricsEndpoints(t *testing.T) {
 		},
 	}
 
-	if err := startHTTPServices(context.Background(), cfg, c, m, res, handler, logger, nil, ""); err != nil {
+	if _, err := startHTTPServices(context.Background(), cfg, c, m, res, handler, logger, nil, ""); err != nil {
 		t.Fatalf("startHTTPServices legacy mode error: %v", err)
 	}
 
@@ -852,7 +868,7 @@ func TestStartHTTPServices_WebMode_DoHAndZabbix(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 
-	if err := startHTTPServices(ctx, cfg, c, m, res, handler, logger, nil, "labyrinth.yaml"); err != nil {
+	if _, err := startHTTPServices(ctx, cfg, c, m, res, handler, logger, nil, "labyrinth.yaml"); err != nil {
 		t.Fatalf("startHTTPServices web mode error: %v", err)
 	}
 }

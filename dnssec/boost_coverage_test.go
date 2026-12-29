@@ -323,6 +323,7 @@ func buildNSEC3RData(hashAlg uint8, flags uint8, iterations uint16, salt, nextHa
 func TestValidateDenialResponse_InsecureNoRRSIG(t *testing.T) {
 	mq := &mockQuerier{responses: make(map[string]*dns.Message)}
 	v := NewValidator(mq, nil)
+	v.storeInsecureZone(".", nil) // the tree is provably unsigned
 
 	// NXDOMAIN response with authority but no RRSIG -> Insecure
 	resp := &dns.Message{
@@ -382,7 +383,7 @@ func TestValidateDenialResponse_BogusTimeInvalid(t *testing.T) {
 	}
 }
 
-func TestValidateDenialResponse_IndeterminateFetchDNSKEYError(t *testing.T) {
+func TestValidateDenialResponse_BogusFetchDNSKEYError(t *testing.T) {
 	// No DNSKEY responses configured, so fetch will fail
 	mq := &mockQuerier{responses: make(map[string]*dns.Message)}
 	v := NewValidator(mq, nil)
@@ -409,12 +410,12 @@ func TestValidateDenialResponse_IndeterminateFetchDNSKEYError(t *testing.T) {
 	}
 
 	result := v.ValidateResponse(resp, "nonexist.example.com.", dns.TypeA)
-	if result != Indeterminate {
-		t.Errorf("got %v, want Indeterminate (DNSKEY fetch error)", result)
+	if result != Bogus {
+		t.Errorf("got %v, want Bogus (DNSKEY fetch error)", result)
 	}
 }
 
-func TestValidateDenialResponse_IndeterminateNoMatchingDNSKEY(t *testing.T) {
+func TestValidateDenialResponse_BogusNoMatchingDNSKEY(t *testing.T) {
 	// DNSKEY response exists but with wrong key tag
 	zskRData := encodeDNSKEYRData(256, 3, dns.AlgED25519, make([]byte, 32))
 	mq := &mockQuerier{
@@ -450,8 +451,8 @@ func TestValidateDenialResponse_IndeterminateNoMatchingDNSKEY(t *testing.T) {
 	}
 
 	result := v.ValidateResponse(resp, "nonexist.example.com.", dns.TypeA)
-	if result != Indeterminate {
-		t.Errorf("got %v, want Indeterminate (no matching DNSKEY)", result)
+	if result != Bogus {
+		t.Errorf("got %v, want Bogus (no matching DNSKEY)", result)
 	}
 }
 
@@ -739,6 +740,7 @@ func TestValidateDenialResponse_NSEC3DenialInconclusive(t *testing.T) {
 func TestValidateDenialResponse_MalformedRRSIG(t *testing.T) {
 	mq := &mockQuerier{responses: make(map[string]*dns.Message)}
 	v := NewValidator(mq, nil)
+	v.storeInsecureZone(".", nil) // the tree is provably unsigned
 
 	resp := &dns.Message{
 		Header: dns.Header{
@@ -760,6 +762,7 @@ func TestValidateDenialResponse_MalformedRRSIG(t *testing.T) {
 func TestValidateDenialResponse_MalformedNSEC3(t *testing.T) {
 	mq := &mockQuerier{responses: make(map[string]*dns.Message)}
 	v := NewValidator(mq, nil)
+	v.storeInsecureZone(".", nil) // the tree is provably unsigned
 
 	resp := &dns.Message{
 		Header: dns.Header{
@@ -841,6 +844,7 @@ func TestValidateDenialResponse_RRSIGSkipsNonNSEC3NonSOA(t *testing.T) {
 func TestValidateDenialResponse_NODATAEmptyAnswers(t *testing.T) {
 	mq := &mockQuerier{responses: make(map[string]*dns.Message)}
 	v := NewValidator(mq, nil)
+	v.storeInsecureZone(".", nil) // the tree is provably unsigned
 
 	// NODATA: RCODE=0, empty answers, with authority
 	resp := &dns.Message{
@@ -868,6 +872,7 @@ func TestValidateDenialResponse_NODATAEmptyAnswers(t *testing.T) {
 func TestValidateDenialResponse_OtherAuthorityRRsCollected(t *testing.T) {
 	mq := &mockQuerier{responses: make(map[string]*dns.Message)}
 	v := NewValidator(mq, nil)
+	v.storeInsecureZone(".", nil) // the tree is provably unsigned
 
 	resp := &dns.Message{
 		Header: dns.Header{
@@ -894,6 +899,7 @@ func TestValidateDenialResponse_OtherAuthorityRRsCollected(t *testing.T) {
 func TestValidateResponse_NXDomainTriggersValidateDenial(t *testing.T) {
 	mq := &mockQuerier{responses: make(map[string]*dns.Message)}
 	v := NewValidator(mq, nil)
+	v.storeInsecureZone(".", nil) // the tree is provably unsigned
 
 	// Non-empty answers but RCODE is NXDOMAIN — should still go into denial path
 	resp := &dns.Message{

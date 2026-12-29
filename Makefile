@@ -25,7 +25,7 @@ GO_PACKAGES := . \
 	./web \
 	./xfr/...
 
-.PHONY: build build-go webui test test-race check-web-race-tests soak bench fuzz lint vet vuln check-go-package-scope docker clean cross install uninstall
+.PHONY: build build-go webui test test-race smoke cover check-web-race-tests soak bench fuzz lint vet vuln check-go-package-scope docker clean cross install uninstall
 
 # Parallelism caps for ~8 GiB hosts and GitHub runners. Race builds roughly
 # double RSS; unrestricted package parallelism OOMs the box (exit 143 /
@@ -40,7 +40,7 @@ GO_LINT_P  ?= 2
 # Packages worth the race-detector cost. Full-tree -race compile is what
 # freezes the DNS host and kills CI; keep the hot path covered, rest via
 # plain `make test`.
-GO_RACE_PACKAGES := ./dns/... ./dnssec/... ./resolver/... ./cache/... ./server/... ./security/...
+GO_RACE_PACKAGES := . ./dns/... ./dnssec/... ./resolver/... ./cache/... ./server/... ./security/...
 
 # ./web runs race-scoped rather than whole-package: it is the only package
 # with 450+ tests, and instrumenting all of them buys little. The filter keeps
@@ -120,6 +120,17 @@ test-race: check-web-race-tests
 	# See WEB_RACE_TESTS / WEB_RACE_P.
 	GOMAXPROCS=$(WEB_RACE_P) go test -p $(GO_RACE_P) -parallel $(GO_RACE_P) \
 		./web -run '$(WEB_RACE_TESTS)' -count=1 -race -timeout 15m $(SHORT_FLAG)
+
+# End-to-end smoke test: boots the built binary on high ports and walks every
+# user-facing flow (DNS over UDP/TCP/DoT/DoH, local zones, blocklist, DNSSEC,
+# web auth + API, metrics, shutdown). SMOKE_OFFLINE=1 skips recursion checks.
+smoke: build-go
+	test/smoke/smoke.sh ./labyrinth
+
+# Per-function coverage report across the repository-owned packages.
+cover:
+	go test -p $(GO_TEST_P) $(GO_PACKAGES) -count=1 -timeout 20m -coverprofile=coverage.out -covermode=atomic
+	go tool cover -func=coverage.out | tail -1
 
 soak:
 	go test -tags soak ./test/soak/ -run TestSoak -timeout 72h -v

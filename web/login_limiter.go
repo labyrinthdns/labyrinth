@@ -16,7 +16,6 @@ const (
 	loginMaxFailures   = 5
 	loginFailureWindow = 60 * time.Second
 	loginLockoutFor    = 60 * time.Second
-	loginCleanupTick   = 5 * time.Minute
 	loginIdleEvict     = 15 * time.Minute
 	// loginMaxEntries caps how many distinct IPs the limiter will
 	// track at once. Without this cap a botnet hitting /api/auth/login
@@ -30,6 +29,9 @@ const (
 	// the map within a few cycles.
 	loginMaxEntries = 50000
 )
+
+// loginCleanupTick is a variable so tests need not wait it out.
+var loginCleanupTick = 5 * time.Minute
 
 // loginLimiter is a per-IP sliding-window failure counter for the admin login
 // endpoint. It is intentionally tighter than the resolver's RateLimiter because
@@ -197,9 +199,6 @@ func retryAfterDuration(d time.Duration) time.Duration {
 	rounded := d.Truncate(time.Second)
 	if rounded < d {
 		rounded += time.Second
-	}
-	if rounded < time.Second {
-		return time.Second
 	}
 	return rounded
 }

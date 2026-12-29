@@ -49,11 +49,7 @@ func buildStaticLocalZones(cfg *config.Config, logger *slog.Logger) []resolver.L
 		"localhost. AAAA ::1",
 	}
 	for _, s := range defaultRecords {
-		rec, err := resolver.ParseLocalRecord(s)
-		if err != nil {
-			logger.Error("failed to parse default local record", "record", s, "error", err)
-			continue
-		}
+		rec, _ := resolver.ParseLocalRecord(s) // constant and valid
 		localhostZone.Records = append(localhostZone.Records, *rec)
 	}
 	zones = append(zones, localhostZone)
@@ -110,8 +106,8 @@ func buildStaticLocalZones(cfg *config.Config, logger *slog.Logger) []resolver.L
 // loadZoneFileRecords parses a BIND master-file (RFC 1035 §5) into local-zone
 // records.
 //
-// An empty result is an error rather than an empty zone: a zone with no records
-// would answer NXDOMAIN for everything under it, which is a very different — and
+// A file without records is an error rather than an empty zone (ReadZone insists
+// on an SOA): a zone with no records would answer NXDOMAIN for everything under it, which is a very different — and
 // much more confusing — thing to discover than a startup log line saying the
 // file was empty.
 func loadZoneFileRecords(zone, path string) ([]resolver.LocalRecord, error) {
@@ -124,9 +120,6 @@ func loadZoneFileRecords(zone, path string) ([]resolver.LocalRecord, error) {
 	rrs, err := dns.ReadZone(zone, f)
 	if err != nil {
 		return nil, err
-	}
-	if len(rrs) == 0 {
-		return nil, fmt.Errorf("zone file %q contains no records", path)
 	}
 
 	records := make([]resolver.LocalRecord, 0, len(rrs))
@@ -343,6 +336,9 @@ func transferZoneConfig(sz config.SecondaryZoneConfig, logger *slog.Logger, kind
 		Name:      sz.TSIGKeyName,
 		Algorithm: sz.TSIGAlgorithm,
 		Secret:    secret,
+	}
+	if err := zc.TSIGKey.Validate(); err != nil {
+		return zc, fmt.Errorf("tsig_algorithm: %w", err)
 	}
 	return zc, nil
 }

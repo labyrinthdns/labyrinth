@@ -108,9 +108,8 @@ func Unpack(buf []byte) (*Message, error) {
 
 	r := newWireReader(buf)
 
-	if err := msg.Header.Unpack(r); err != nil {
-		return nil, err
-	}
+	// Cannot fail: the 12-octet header is present (checked above).
+	_ = msg.Header.Unpack(r)
 
 	// Questions
 	offset := r.offset
@@ -236,11 +235,12 @@ func Pack(msg *Message, buf []byte) ([]byte, error) {
 // target (RFC 6672 §2.1) and SRV target (RFC 2782). Keying compression
 // case-insensitively (for 0x20) makes these names match earlier owners more
 // often, so they MUST be written out in full.
+//
+// Every caller passes a name DecodeName just produced from RDATA, and such a
+// name always re-encodes (labels and escapes are preserved), so the encode
+// error is impossible here.
 func writeUncompressedName(w *wireWriter, name string) error {
-	nb, err := EncodeNameToBytes(name)
-	if err != nil {
-		return err
-	}
+	nb, _ := EncodeNameToBytes(name)
 	return w.writeBytes(nb)
 }
 

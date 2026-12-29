@@ -212,8 +212,8 @@ func isEDNSFormErr(msg *dns.Message) bool {
 // that follows is validated as usual (TXID, 0x20 question echo, TC→TCP),
 // and the server is remembered so later queries skip the confirmation.
 //
-// The downgrade cannot weaken DNSSEC: a non-EDNS answer carries no RRSIGs,
-// so for a signed zone the validator returns Bogus, never Insecure.
+// A non-EDNS answer carries no RRSIGs, so with validation on it is only
+// accepted for zones the DS chain does not require to be signed.
 func (r *Resolver) confirmEDNSFormErr(nsIP, name string, qtype, qclass uint16, clientECS *dns.ECSOption, first *dns.Message) (*dns.Message, error) {
 	confirm, err := r.sendQuery(nsIP, name, qtype, qclass, true, clientECS, r.serverCookieCache.Get(nsIP))
 	if err != nil {
@@ -515,9 +515,7 @@ func (r *Resolver) sendQueryCaps(nsIP string, name string, qtype uint16, qclass 
 		if err != nil {
 			return nil, err
 		}
-		if msg.Header.ID != txID {
-			return nil, errTXIDMismatch
-		}
+		// queryTCP has already matched the transaction ID.
 		if err := validateQuestion(msg, queryName, qtype, qclass, caps); err != nil {
 			return nil, err
 		}
@@ -743,10 +741,7 @@ func extractResponseECS(msg *dns.Message) *dns.ECSOption {
 		if rr.Type != dns.TypeOPT {
 			continue
 		}
-		opt, err := dns.ParseOPT(rr)
-		if err != nil || opt == nil {
-			return nil
-		}
+		opt, _ := dns.ParseOPT(rr) // only fails for a non-OPT record
 		ecs, err := dns.ExtractECSFromOPT(opt)
 		if err != nil {
 			return nil
@@ -814,9 +809,7 @@ func randomizeCase(name string) string {
 
 func randomTXID() (uint16, error) {
 	var b [2]byte
-	if _, err := rand.Read(b[:]); err != nil {
-		return 0, err
-	}
+	rand.Read(b[:]) // never returns an error (Go 1.24+)
 	return binary.BigEndian.Uint16(b[:]), nil
 }
 

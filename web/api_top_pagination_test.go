@@ -27,10 +27,7 @@ func newTopTestServer(t *testing.T) *AdminServer {
 			TopDomainsLimit: 10,
 		},
 	}
-	srv, err := NewAdminServer(cfg, c, m, nil, logger, nil)
-	if err != nil {
-		t.Fatalf("NewAdminServer failed: %v", err)
-	}
+	srv := NewAdminServer(cfg, c, m, nil, logger, nil)
 	return srv
 }
 

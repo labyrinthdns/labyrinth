@@ -3,6 +3,7 @@ package web
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"net/http"
 	"strconv"
 	"time"
@@ -52,33 +53,30 @@ func (s *AdminServer) handleQueryStreamWS(w http.ResponseWriter, r *http.Request
 	conn.SetReadLimit(MaxWebSocketMessageBytes)
 	defer conn.Close(websocket.StatusNormalClosure, "closing")
 
-	ctx := r.Context()
+	// The stream is server→client only, but coder/websocket processes
+	// control frames (the pong for the keepalive Ping below, the peer's
+	// close) only while something reads the connection. Without a reader
+	// every Ping waited for a pong that was never read, timed out, and tore
+	// down a healthy stream ~40s after it opened. CloseRead runs that reader
+	// and cancels ctx as soon as the peer goes away.
+	ctx := conn.CloseRead(r.Context())
 
-	// Send backfill of recent entries
-	backfill := s.queryLog.Recent(50)
+	// The backfill and the subscription are taken together, so an entry
+	// recorded while the backfill is being written is neither lost nor doubled.
+	subID, ch, backfill := s.queryLog.SubscribeWithRecent(50)
+	defer s.queryLog.Unsubscribe(subID)
 	for _, entry := range backfill {
-		data, err := json.Marshal(entry)
-		if err != nil {
-			continue
-		}
-		writeCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
-		err = conn.Write(writeCtx, websocket.MessageText, data)
-		cancel()
-		if err != nil {
+		if writeWSJSON(ctx, conn, entry) != nil {
 			return
 		}
 	}
-
-	// Subscribe to new entries
-	subID, ch := s.queryLog.Subscribe()
-	defer s.queryLog.Unsubscribe(subID)
 
 	// Keepalive: send a websocket ping every 30s. This both surfaces dead
 	// peers quickly (browser tab in background, laptop asleep, NAT/proxy
 	// idle timeout) and keeps intermediaries from silently dropping the
 	// connection. Without this, clients can sit on a zombie OPEN socket
 	// until TCP RST eventually arrives — minutes later.
-	pingTicker := time.NewTicker(30 * time.Second)
+	pingTicker := time.NewTicker(wsKeepalivePingInterval)
 	defer pingTicker.Stop()
 
 	for {
@@ -86,7 +84,7 @@ func (s *AdminServer) handleQueryStreamWS(w http.ResponseWriter, r *http.Request
 		case <-ctx.Done():
 			return
 		case <-pingTicker.C:
-			pingCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
+			pingCtx, cancel := context.WithTimeout(ctx, wsPingTimeout)
 			err := conn.Ping(pingCtx)
 			cancel()
 			if err != nil {
@@ -96,16 +94,27 @@ func (s *AdminServer) handleQueryStreamWS(w http.ResponseWriter, r *http.Request
 			if !ok {
 				return
 			}
-			data, err := json.Marshal(entry)
-			if err != nil {
-				continue
-			}
-			writeCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
-			err = conn.Write(writeCtx, websocket.MessageText, data)
-			cancel()
-			if err != nil {
+			if writeWSJSON(ctx, conn, entry) != nil {
 				return
 			}
 		}
 	}
+}
+
+// wsWriteTimeout and wsPingTimeout bound how long a client that stopped
+// reading can hold a stream. Variables so tests need not wait them out.
+var (
+	wsWriteTimeout = 5 * time.Second
+	wsPingTimeout  = 10 * time.Second
+)
+
+// writeWSJSON sends v as one text frame. The messages are plain structs of
+// this package, which always marshal.
+func writeWSJSON(ctx context.Context, conn *websocket.Conn, v any) error {
+	data, _ := json.Marshal(v)
+	writeCtx, cancel := context.WithTimeout(ctx, wsWriteTimeout)
+	defer cancel()
+	// A deadline that passes during the write breaks the connection even when
+	// the frame itself still went out.
+	return errors.Join(conn.Write(writeCtx, websocket.MessageText, data), writeCtx.Err())
 }

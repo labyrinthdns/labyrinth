@@ -393,10 +393,7 @@ func (r *Resolver) traceIterative(
 			t.emit("classify", TraceStatusInfo, "every NS answered empty NOERROR (or failed) — treating as NODATA", map[string]any{"zone": currentZone})
 			result := &ResolveResult{RCODE: dns.RCodeNoError}
 			if r.dnssecValidator.Load() != nil && !opts.SkipDNSSEC {
-				result.DNSSECStatus = r.validateDenialIfEnabled(emptyNoData, name, qtype, false)
-				if result.DNSSECStatus == "bogus" {
-					return &ResolveResult{RCODE: dns.RCodeServFail, DNSSECStatus: "bogus"}, nil
-				}
+				result = r.denialResult(r.dnssecValidator.Load(), emptyNoData, name, qtype, result)
 			}
 			return result, nil
 		}
@@ -618,7 +615,7 @@ func (r *Resolver) traceIterative(
 				RCODE:     dns.RCodeNXDomain,
 			}
 			if r.dnssecValidator.Load() != nil && !opts.SkipDNSSEC {
-				status := r.validateDenialIfEnabled(response, name, qtype, false)
+				status := r.validateDenialIfEnabled(r.dnssecValidator.Load(), response, name, qtype)
 				result.DNSSECStatus = status
 				t.emit("dnssec", denialStatus(status), fmt.Sprintf("NXDOMAIN denial proof: %s", nzs(status)), map[string]any{
 					"verdict": status,
@@ -636,7 +633,7 @@ func (r *Resolver) traceIterative(
 				RCODE:     dns.RCodeNoError,
 			}
 			if r.dnssecValidator.Load() != nil && !opts.SkipDNSSEC {
-				status := r.validateDenialIfEnabled(response, name, qtype, false)
+				status := r.validateDenialIfEnabled(r.dnssecValidator.Load(), response, name, qtype)
 				result.DNSSECStatus = status
 				t.emit("dnssec", denialStatus(status), fmt.Sprintf("NODATA denial proof: %s", nzs(status)), map[string]any{
 					"verdict": status,

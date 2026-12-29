@@ -46,10 +46,7 @@ func testAdminServerWithBlocklist(t *testing.T) *AdminServer {
 	bl := blocklist.NewManager(blocklist.ManagerConfig{
 		BlockingMode: "nxdomain",
 	}, logger)
-	srv, err := NewAdminServer(cfg, c, m, nil, logger, bl)
-	if err != nil {
-		t.Fatalf("NewAdminServer failed: %v", err)
-	}
+	srv := NewAdminServer(cfg, c, m, nil, logger, bl)
 	return srv
 }
 
@@ -67,10 +64,7 @@ func testAdminServerWithResolver(t *testing.T) *AdminServer {
 		},
 	}
 	r := resolver.NewResolver(c, resolver.ResolverConfig{MaxDepth: 10}, m, logger)
-	srv, err := NewAdminServer(cfg, c, m, r, logger, nil)
-	if err != nil {
-		t.Fatalf("NewAdminServer failed: %v", err)
-	}
+	srv := NewAdminServer(cfg, c, m, r, logger, nil)
 	return srv
 }
 
@@ -459,10 +453,7 @@ func TestHandleTopClients(t *testing.T) {
 			TopDomainsLimit: 10,
 		},
 	}
-	srv, err := NewAdminServer(cfg, c, m, nil, logger, nil)
-	if err != nil {
-		t.Fatalf("NewAdminServer failed: %v", err)
-	}
+	srv := NewAdminServer(cfg, c, m, nil, logger, nil)
 
 	srv.RecordQuery("192.168.1.1", "test.com.", "A", "NOERROR", false, 1.0)
 	srv.RecordQuery("192.168.1.1", "test.com.", "A", "NOERROR", false, 1.0)
@@ -498,10 +489,7 @@ func TestHandleTopClients_WithLimitParam(t *testing.T) {
 			TopDomainsLimit: 10,
 		},
 	}
-	srv, err := NewAdminServer(cfg, c, m, nil, logger, nil)
-	if err != nil {
-		t.Fatalf("NewAdminServer failed: %v", err)
-	}
+	srv := NewAdminServer(cfg, c, m, nil, logger, nil)
 
 	for i := 0; i < 5; i++ {
 		srv.RecordQuery(fmt.Sprintf("10.0.0.%d", i), "test.com.", "A", "NOERROR", false, 1.0)
@@ -545,10 +533,7 @@ func TestHandleTopDomains(t *testing.T) {
 			TopDomainsLimit: 10,
 		},
 	}
-	srv, err := NewAdminServer(cfg, c, m, nil, logger, nil)
-	if err != nil {
-		t.Fatalf("NewAdminServer failed: %v", err)
-	}
+	srv := NewAdminServer(cfg, c, m, nil, logger, nil)
 
 	srv.RecordQuery("10.0.0.1", "popular.com.", "A", "NOERROR", false, 1.0)
 	srv.RecordQuery("10.0.0.1", "popular.com.", "A", "NOERROR", false, 1.0)
@@ -584,10 +569,7 @@ func TestHandleTopDomains_WithLimitParam(t *testing.T) {
 			TopDomainsLimit: 10,
 		},
 	}
-	srv, err := NewAdminServer(cfg, c, m, nil, logger, nil)
-	if err != nil {
-		t.Fatalf("NewAdminServer failed: %v", err)
-	}
+	srv := NewAdminServer(cfg, c, m, nil, logger, nil)
 
 	for i := 0; i < 5; i++ {
 		srv.RecordQuery("10.0.0.1", fmt.Sprintf("domain%d.com.", i), "A", "NOERROR", false, 1.0)
@@ -1707,7 +1689,7 @@ func TestHandleSetupComplete_WriteError(t *testing.T) {
 }
 
 // ===========================================================================
-// writeConfigYAML: rate limit with burst=0 (api_setup.go)
+// renderConfigYAML: rate limit with burst=0 (api_setup.go)
 // ===========================================================================
 
 func TestWriteConfigYAML_RateLimitNoBurst(t *testing.T) {
@@ -1723,7 +1705,7 @@ func TestWriteConfigYAML_RateLimitNoBurst(t *testing.T) {
 		// RateLimitBurst = 0 — no burst line
 	}
 
-	if err := writeConfigYAML(path, cfg, ""); err != nil {
+	if err := os.WriteFile(path, renderConfigYAML(cfg, ""), 0o600); err != nil {
 		t.Fatal(err)
 	}
 
@@ -1771,7 +1753,7 @@ func TestValidateJWT_InvalidPayloadJSON(t *testing.T) {
 
 func TestValidateJWT_InvalidSignatureEncoding(t *testing.T) {
 	secret := []byte("test-secret")
-	token, _ := generateJWT("user", secret)
+	token := generateJWT("user", secret)
 	parts := strings.SplitN(token, ".", 3)
 	// Replace signature with invalid base64
 	token = parts[0] + "." + parts[1] + ".!!!invalid!!!"
@@ -2110,7 +2092,7 @@ func TestHandleQueryStreamWS_ContextCancel(t *testing.T) {
 // ===========================================================================
 
 // ===========================================================================
-// handleSetupComplete: error from writeConfigYAML (api_setup.go)
+// handleSetupComplete: error from renderConfigYAML (api_setup.go)
 // ===========================================================================
 
 func TestHandleSetupComplete_WriteConfigError(t *testing.T) {
@@ -2133,20 +2115,6 @@ func TestHandleSetupComplete_WriteConfigError(t *testing.T) {
 
 	if w.Code != http.StatusInternalServerError {
 		t.Fatalf("want 500, got %d; body: %s", w.Code, w.Body.String())
-	}
-}
-
-// ===========================================================================
-// writeConfigYAML: os.Create error (api_setup.go)
-// ===========================================================================
-
-func TestWriteConfigYAML_CreateError(t *testing.T) {
-	// Use a path inside a directory that doesn't exist
-	tmpDir := t.TempDir()
-	badPath := filepath.Join(tmpDir, "nonexistent-subdir", "deeper", "config.yaml")
-	err := writeConfigYAML(badPath, SetupRequest{}, "")
-	if err == nil {
-		t.Fatal("expected error for invalid path")
 	}
 }
 

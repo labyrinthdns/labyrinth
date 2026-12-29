@@ -129,10 +129,8 @@ func dialDoT(addr string, cfg DoTPolicy, timeout time.Duration) (net.Conn, error
 	}
 
 	conn := tls.Client(raw, tlsCfg)
-	if err := conn.SetDeadline(time.Now().Add(handshakeTimeout)); err != nil {
-		raw.Close()
-		return nil, err
-	}
+	// SetDeadline only fails on a closed connection, which the next I/O reports.
+	_ = conn.SetDeadline(time.Now().Add(handshakeTimeout))
 	if err := conn.Handshake(); err != nil {
 		raw.Close()
 		return nil, fmt.Errorf("dot: handshake with %s: %w", addr, err)
@@ -146,10 +144,7 @@ func dialDoT(addr string, cfg DoTPolicy, timeout time.Duration) (net.Conn, error
 	}
 
 	// Clear the handshake deadline; the caller sets a per-exchange one.
-	if err := conn.SetDeadline(time.Time{}); err != nil {
-		conn.Close()
-		return nil, err
-	}
+	_ = conn.SetDeadline(time.Time{})
 	return conn, nil
 }
 

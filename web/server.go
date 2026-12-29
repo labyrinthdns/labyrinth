@@ -209,16 +209,14 @@ type AdminServer struct {
 
 // NewAdminServer creates a new AdminServer. The bl parameter is optional and
 // may be nil when the blocklist feature is disabled.
-func NewAdminServer(cfg *config.Config, c *cache.Cache, m *metrics.Metrics, r *resolver.Resolver, logger *slog.Logger, bl *blocklist.Manager) (*AdminServer, error) {
+func NewAdminServer(cfg *config.Config, c *cache.Cache, m *metrics.Metrics, r *resolver.Resolver, logger *slog.Logger, bl *blocklist.Manager) *AdminServer {
 	bufSize := cfg.Web.QueryLogBuffer
 	if bufSize <= 0 {
 		bufSize = 1000
 	}
 
 	secret := make([]byte, 32)
-	if _, err := rand.Read(secret); err != nil {
-		return nil, fmt.Errorf("failed to generate JWT secret: %w", err)
-	}
+	rand.Read(secret) // never returns an error (Go 1.24+)
 
 	cleanupInterval := 5 * time.Minute
 	topTrackingLimitClients := cfg.Web.TopClientsLimit
@@ -258,7 +256,7 @@ func NewAdminServer(cfg *config.Config, c *cache.Cache, m *metrics.Metrics, r *r
 	// Wire fallback time-series: route fallback events into the aggregator.
 	s.wireFallbackTimeSeries()
 
-	return s, nil
+	return s
 }
 
 func (s *AdminServer) wireFallbackTimeSeries() {
@@ -293,6 +291,10 @@ func (s *AdminServer) SetRuntimeApplier(fn func(*config.Config)) {
 func (s *AdminServer) CertManager() *certmanager.Manager {
 	return s.certMgr
 }
+
+// acmeHTTPAddr is where HTTP-01 challenges arrive; the port is fixed by
+// RFC 8555 §8.3. A variable for tests, which cannot bind it.
+var acmeHTTPAddr = ":80"
 
 // Start starts the HTTP server and blocks until the context is cancelled.
 func (s *AdminServer) Start(ctx context.Context) error {
@@ -375,7 +377,7 @@ func (s *AdminServer) Start(ctx context.Context) error {
 		srv.TLSConfig = s.certMgr.TLSConfig()
 	}
 
-	errCh := make(chan error, 3)
+	errCh := make(chan error, 2) // one per server below, so no send blocks
 
 	// Start HTTP-01 challenge handler + HTTPS redirect on port 80
 	if autoTLS {
@@ -388,7 +390,7 @@ func (s *AdminServer) Start(ctx context.Context) error {
 			// file descriptor table. Match the same timeout regime as the
 			// main admin server so the surface is uniform.
 			httpSrv := &http.Server{
-				Addr:              ":80",
+				Addr:              acmeHTTPAddr,
 				Handler:           s.certMgr.HTTPHandler(nil),
 				ReadHeaderTimeout: 10 * time.Second,
 				ReadTimeout:       15 * time.Second,
@@ -401,8 +403,10 @@ func (s *AdminServer) Start(ctx context.Context) error {
 				// footprint of a hostile actor camping on :80.
 				MaxHeaderBytes: 16 << 10,
 			}
-			s.logger.Info("auto-tls: HTTP-01 challenge listener starting", "addr", ":80")
-			if err := httpSrv.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
+			s.logger.Info("auto-tls: HTTP-01 challenge listener starting", "addr", acmeHTTPAddr)
+			stop := context.AfterFunc(ctx, func() { _ = httpSrv.Close() })
+			defer stop()
+			if err := httpSrv.ListenAndServe(); !errors.Is(err, http.ErrServerClosed) {
 				// Port 80 may be unavailable — log but don't fail; TLS-ALPN-01 is primary.
 				s.logger.Warn("auto-tls: HTTP-01 listener failed (TLS-ALPN-01 still active)", "error", err)
 			}
@@ -414,45 +418,33 @@ func (s *AdminServer) Start(ctx context.Context) error {
 			s.logger.Info("admin dashboard HTTP/3 starting", "addr", addr)
 			var err error
 			if autoTLS {
-				// TLSConfig already set on h3Server
-				err = h3Server.ListenAndServeTLS("", "")
+				// Not ListenAndServeTLS: http3's version ignores TLSConfig and
+				// always loads the named files.
+				err = h3Server.ListenAndServe()
 			} else {
 				err = h3Server.ListenAndServeTLS(s.config.Load().Web.TLSCertFile, s.config.Load().Web.TLSKeyFile)
 			}
-			if err != nil && !errors.Is(err, http.ErrServerClosed) {
-				select {
-				case errCh <- fmt.Errorf("admin HTTP/3 server error: %w", err):
-				default:
-				}
+			if !errors.Is(err, http.ErrServerClosed) {
+				errCh <- fmt.Errorf("admin HTTP/3 server error: %w", err)
 			}
 		}()
 	}
 
 	go func() {
-		if autoTLS {
+		var err error
+		switch web := s.config.Load().Web; {
+		case autoTLS:
 			s.logger.Info("admin dashboard starting with auto-TLS", "addr", addr, "domain", s.certMgr.Domain())
-			if err := srv.ListenAndServeTLS("", ""); err != nil && err != http.ErrServerClosed {
-				select {
-				case errCh <- err:
-				default:
-				}
-			}
-		} else if s.config.Load().Web.TLSEnabled && s.config.Load().Web.TLSCertFile != "" && s.config.Load().Web.TLSKeyFile != "" {
+			err = srv.ListenAndServeTLS("", "")
+		case web.TLSEnabled && web.TLSCertFile != "" && web.TLSKeyFile != "":
 			s.logger.Info("admin dashboard starting with TLS", "addr", addr)
-			if err := srv.ListenAndServeTLS(s.config.Load().Web.TLSCertFile, s.config.Load().Web.TLSKeyFile); err != nil && err != http.ErrServerClosed {
-				select {
-				case errCh <- err:
-				default:
-				}
-			}
-		} else {
+			err = srv.ListenAndServeTLS(web.TLSCertFile, web.TLSKeyFile)
+		default:
 			s.logger.Info("admin dashboard starting", "addr", addr)
-			if err := srv.ListenAndServe(); err != nil && err != http.ErrServerClosed {
-				select {
-				case errCh <- err:
-				default:
-				}
-			}
+			err = srv.ListenAndServe()
+		}
+		if !errors.Is(err, http.ErrServerClosed) {
+			errCh <- err
 		}
 	}()
 
@@ -468,10 +460,7 @@ func (s *AdminServer) Start(ctx context.Context) error {
 			h3Err = h3Server.Shutdown(shutdownCtx)
 		}
 
-		if httpErr != nil {
-			return httpErr
-		}
-		return h3Err
+		return errors.Join(httpErr, h3Err)
 	case err := <-errCh:
 		return fmt.Errorf("admin server error: %w", err)
 	}
@@ -756,11 +745,7 @@ func (s *AdminServer) cleanupStaleClients() {
 	// Keep the heap's live accounting in step so evictOldestClientLocked does
 	// not mistake ordinary TTL reaping for an out-of-band map write. Clamped
 	// at zero: entries written straight into the map were never counted.
-	if n := s.clientNumHeapLive - removed; n > 0 {
-		s.clientNumHeapLive = n
-	} else {
-		s.clientNumHeapLive = 0
-	}
+	s.clientNumHeapLive = max(s.clientNumHeapLive-removed, 0)
 
 	if removed > 0 && s.logger != nil {
 		s.logger.Debug("cleaned up stale client query entries", "count", removed)

@@ -1,6 +1,9 @@
 package dns
 
-import "encoding/binary"
+import (
+	"encoding/binary"
+	"strings"
+)
 
 // UnpackRR decodes a resource record from the wire format.
 // For types with compressed domain names in RDATA (NS, CNAME, PTR, MX, SOA, SRV),
@@ -168,22 +171,22 @@ func BuildPlainName(name string) []byte {
 
 // encodePlainName encodes a domain name as uncompressed wire-format label sequence.
 func encodePlainName(name string) []byte {
-	if name == "" || name == "." {
-		return []byte{0x00}
-	}
-	if name[len(name)-1] == '.' {
-		name = name[:len(name)-1]
-	}
-	var buf []byte
-	start := 0
-	for i := 0; i <= len(name); i++ {
-		if i == len(name) || name[i] == '.' {
-			label := name[start:i]
-			buf = append(buf, byte(len(label)))
-			buf = append(buf, label...)
-			start = i + 1
+	labels, err := splitLabels(name)
+	if err != nil {
+		// Not a valid name (empty label, dangling escape). Keep the
+		// non-empty labels rather than emit a zero-length label mid-name,
+		// which would truncate the wire name and misalign whatever follows.
+		labels = labels[:0]
+		for _, l := range strings.Split(strings.TrimSuffix(name, "."), ".") {
+			if l != "" {
+				labels = append(labels, l)
+			}
 		}
 	}
-	buf = append(buf, 0x00)
-	return buf
+	buf := make([]byte, 0, len(name)+2)
+	for _, label := range labels {
+		buf = append(buf, byte(len(label)))
+		buf = append(buf, label...)
+	}
+	return append(buf, 0x00)
 }

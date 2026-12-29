@@ -226,15 +226,14 @@ func emitOwner(sb *strings.Builder, name string, records []ResourceRecord) error
 	ordered := append(append(append(append([]ResourceRecord{}, ns...), soa...), dnssec...), other...)
 
 	for _, r := range ordered {
-		// SOA is special: the header line already opened the parens,
-		// so emitting the SOA here writes the five timers and the
-		// closing paren on a single continuation line.
-		if r.Type == TypeSOA {
-			if err := emitSOAMiddle(sb, r); err != nil {
-				return err
-			}
-			continue
-		}
+		// An SOA reaching here was NOT written by FormatZone's header (the
+		// apex SOA is filtered out by the caller), so nothing has opened
+		// its line yet: it must be emitted whole. Writing only the timers
+		// and ")" — as this used to — left orphan indented lines that the
+		// parser read as owner-inheriting records with no TYPE, so any
+		// export with an SOA below the apex (or with no apex given) could
+		// not be loaded back. FormatRData renders the complete
+		// "mname rname ( ... )" form.
 		rdata, err := FormatRData(r)
 		if err != nil {
 			return fmt.Errorf("zone %q owner %q type %d: %w", name, r.Name, r.Type, err)

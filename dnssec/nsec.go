@@ -48,24 +48,32 @@ func VerifyNSECDenial(qname string, qtype uint16, rcode uint8, records []NSECRec
 	}
 	qname = canonicalName(qname)
 
-	// 1) NODATA — NSEC at qname denying qtype.
-	for _, n := range records {
-		owner := canonicalName(n.OwnerName)
-		if owner != qname {
-			continue
+	// 1) NODATA — NSEC at qname denying qtype. Not for NXDOMAIN: an NSEC
+	//    at qname with an NXDOMAIN RCODE is the compact-denial shape and is
+	//    judged by step 2, which additionally refuses a DNAME owner. Running
+	//    this loop first for NXDOMAIN accepted every NSEC that step 2 would
+	//    and shadowed its DNAME check entirely, so a replayed NSEC for a
+	//    DNAME owner plus a forged (unsigned) NXDOMAIN RCODE validated as a
+	//    Secure name error for a name that provably exists.
+	if rcode != dns.RCodeNXDomain {
+		for _, n := range records {
+			owner := canonicalName(n.OwnerName)
+			if owner != qname {
+				continue
+			}
+			if nsecHasType(&n.NSECRecord, qtype) {
+				continue
+			}
+			if nsecHasType(&n.NSECRecord, dns.TypeCNAME) {
+				continue
+			}
+			// A parent-side NSEC at a delegation point has NS set and SOA clear.
+			// It cannot prove NODATA for the child zone's own data.
+			if nsecHasType(&n.NSECRecord, dns.TypeNS) && !nsecHasType(&n.NSECRecord, dns.TypeSOA) {
+				continue
+			}
+			return true, nil
 		}
-		if nsecHasType(&n.NSECRecord, qtype) {
-			continue
-		}
-		if nsecHasType(&n.NSECRecord, dns.TypeCNAME) {
-			continue
-		}
-		// A parent-side NSEC at a delegation point has NS set and SOA clear.
-		// It cannot prove NODATA for the child zone's own data.
-		if nsecHasType(&n.NSECRecord, dns.TypeNS) && !nsecHasType(&n.NSECRecord, dns.TypeSOA) {
-			continue
-		}
-		return true, nil
 	}
 
 	// 1b) Wildcard NODATA (RFC 4035 §5.4 / RFC 4592) — NOERROR only.
@@ -139,26 +147,23 @@ func VerifyNSECDenial(qname string, qtype uint16, rcode uint8, records []NSECRec
 	}
 
 	ce := closestEncloser(qname, coveringOwner, coveringNext)
-	if ce == "" {
-		// Closest encloser is the root.
-		ce = ""
-	}
-
+	// ce == "" is the root, whose wildcard is plain "*".
 	wildcard := "*"
 	if ce != "" {
 		wildcard = "*." + ce
 	}
 
+	// Only a covering NSEC over *.<ce> completes a name-error proof. An
+	// existing wildcard — even one lacking qtype — means qname would have
+	// been synthesised from it, so the honest answer is NODATA (handled
+	// above for NOERROR), never NXDOMAIN. Accepting the wildcard's own NSEC
+	// here (as this loop used to) let an off-path attacker flip a wildcard
+	// NODATA's unsigned RCODE to NXDOMAIN and have it validate; the NSEC3
+	// path (VerifyNSEC3Denial5155) already required the cover.
 	for _, n := range records {
 		owner := canonicalName(n.OwnerName)
 		next := canonicalName(n.NextDomainName)
-		// Wildcard does not exist: covering NSEC over *.<ce>.
 		if nsecCoversName(owner, next, wildcard) {
-			return true, nil
-		}
-		// Wildcard exists but lacks qtype (wildcard NODATA after expansion).
-		if owner == wildcard && !nsecHasType(&n.NSECRecord, qtype) &&
-			!nsecHasType(&n.NSECRecord, dns.TypeCNAME) {
 			return true, nil
 		}
 	}

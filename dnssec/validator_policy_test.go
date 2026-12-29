@@ -81,6 +81,7 @@ func TestValidateResponse_AllRRSIGsWeakReturnsInsecure(t *testing.T) {
 	}
 
 	v := NewValidator(&mockQuerier{}, nil)
+	v.storeInsecureZone(".", nil) // the tree is provably unsigned
 	got := v.ValidateResponse(resp, "example.com.", dns.TypeA)
 	if got != Insecure {
 		t.Errorf("expected Insecure for RSASHA1-only response, got %s", got)

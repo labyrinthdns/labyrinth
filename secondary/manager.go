@@ -142,6 +142,9 @@ type Manager struct {
 	static   []resolver.LocalZone
 	logger   *slog.Logger
 	wg       sync.WaitGroup
+	// after schedules the next refresh; time.After outside tests, which
+	// substitute it to run the loops without waiting out SOA timers.
+	after func(time.Duration) <-chan time.Time
 }
 
 // NewManager creates a secondary-zone manager.
@@ -159,6 +162,7 @@ func NewManager(res *resolver.Resolver, static []resolver.LocalZone, zones []Zon
 		res:      res,
 		static:   static,
 		logger:   logger,
+		after:    time.After,
 	}
 	for _, z := range zones {
 		name := normaliseZone(z.Name)
@@ -221,7 +225,7 @@ func (m *Manager) runZone(ctx context.Context, z *zoneState) {
 		select {
 		case <-ctx.Done():
 			return
-		case <-time.After(wait):
+		case <-m.after(wait):
 		}
 	}
 }
@@ -233,7 +237,7 @@ func (m *Manager) runCatalog(ctx context.Context, c CatalogConfig) {
 		select {
 		case <-ctx.Done():
 			return
-		case <-time.After(wait):
+		case <-m.after(wait):
 		}
 	}
 }

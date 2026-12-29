@@ -57,6 +57,10 @@ const (
 	tcpPoolIdleTimeout = 8 * time.Second
 )
 
+// tcpPoolSweepInterval is how often idle connections are looked for. A
+// variable so tests need not wait it out.
+var tcpPoolSweepInterval = tcpPoolIdleTimeout
+
 // pooledTCPConn is an idle connection plus the time it went idle.
 type pooledTCPConn struct {
 	conn     net.Conn
@@ -166,7 +170,7 @@ func (r *Resolver) StartTCPPoolCleanup(ctx context.Context) {
 	}
 	defer r.tcpPool.Close()
 
-	ticker := time.NewTicker(tcpPoolIdleTimeout)
+	ticker := time.NewTicker(tcpPoolSweepInterval)
 	defer ticker.Stop()
 
 	for {

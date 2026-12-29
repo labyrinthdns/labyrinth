@@ -490,10 +490,9 @@ func PadRawResponse(resp []byte, block int) []byte {
 	optRR.RData = append(optRR.RData, make([]byte, need)...)
 	optRR.RDLength = uint16(len(optRR.RData))
 
-	packed2, err := Pack(msg, make([]byte, target+512))
-	if err != nil {
-		return resp
-	}
+	// Cannot fail: this is the message that packed above, grown by exactly
+	// `need` OPT octets, into a buffer of target+512 >= L1+need octets.
+	packed2, _ := Pack(msg, make([]byte, target+512))
 	out := make([]byte, len(packed2))
 	copy(out, packed2)
 	return out

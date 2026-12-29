@@ -33,7 +33,7 @@ func (h *captureTransportHandler) Handle(query []byte, addr net.Addr) ([]byte, e
 	return dns.Pack(resp, make([]byte, 512))
 }
 
-func startTestDoQServer(t *testing.T, handler Handler) (*DoQServer, *tls.Config, context.CancelFunc, <-chan error) {
+func startTestDoQServer(t *testing.T, handler Handler, configure ...func(*DoQServer)) (*DoQServer, *tls.Config, context.CancelFunc, <-chan error) {
 	t.Helper()
 	cert, pool, err := generateSelfSignedCert()
 	if err != nil {
@@ -47,6 +47,9 @@ func startTestDoQServer(t *testing.T, handler Handler) (*DoQServer, *tls.Config,
 	srv, err := newDoQServer("127.0.0.1:0", handler, serverTLS, 2*time.Second, 4, discardLogger())
 	if err != nil {
 		t.Fatalf("newDoQServer: %v", err)
+	}
+	for _, f := range configure { // before Serve reads the fields
+		f(srv)
 	}
 	clientTLS := &tls.Config{
 		RootCAs:    pool,

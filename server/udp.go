@@ -36,12 +36,7 @@ func NewUDPServer(addr string, handler Handler, maxWorkers int, logger *slog.Log
 		return nil, err
 	}
 	if uc, ok := conn.(*net.UDPConn); ok {
-		if err := uc.SetReadBuffer(udpSocketBufferBytes); err != nil {
-			logger.Warn("udp SetReadBuffer failed", "size", udpSocketBufferBytes, "error", err)
-		}
-		if err := uc.SetWriteBuffer(udpSocketBufferBytes); err != nil {
-			logger.Warn("udp SetWriteBuffer failed", "size", udpSocketBufferBytes, "error", err)
-		}
+		growSocketBuffers(uc, logger)
 	}
 
 	if maxWorkers <= 0 {
@@ -149,4 +144,15 @@ func (s *UDPServer) handleUDP(query []byte, clientAddr net.Addr) {
 // Close closes the UDP server.
 func (s *UDPServer) Close() error {
 	return s.conn.Close()
+}
+
+// growSocketBuffers raises the kernel buffers to udpSocketBufferBytes. Failure
+// is only logged: the server works with the default size, just drops earlier.
+func growSocketBuffers(uc *net.UDPConn, logger *slog.Logger) {
+	if err := uc.SetReadBuffer(udpSocketBufferBytes); err != nil {
+		logger.Warn("udp SetReadBuffer failed", "size", udpSocketBufferBytes, "error", err)
+	}
+	if err := uc.SetWriteBuffer(udpSocketBufferBytes); err != nil {
+		logger.Warn("udp SetWriteBuffer failed", "size", udpSocketBufferBytes, "error", err)
+	}
 }

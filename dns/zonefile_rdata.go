@@ -155,9 +155,6 @@ func formatTXT(rdata []byte) (string, error) {
 	// Master-file form is one or more contiguous quoted strings.
 	var sb strings.Builder
 	for len(rdata) > 0 {
-		if len(rdata) < 1 {
-			return "", fmt.Errorf("TXT RDATA truncated length prefix")
-		}
 		n := int(rdata[0])
 		if len(rdata) < 1+n {
 			return "", fmt.Errorf("TXT RDATA truncated string at offset %d", 1)

@@ -16,9 +16,7 @@ import (
 func TestRotateCookieSecret_GraceWindowAcceptsOldCookie(t *testing.T) {
 	h := testHandler()
 	h.logger = nil
-	if err := h.EnableCookies(); err != nil {
-		t.Fatalf("EnableCookies: %v", err)
-	}
+	h.EnableCookies()
 
 	// Mint a server cookie under the current (= first) secret.
 	clientCookie := []byte{1, 2, 3, 4, 5, 6, 7, 8}
@@ -55,9 +53,7 @@ func TestRotateCookieSecret_GraceWindowAcceptsOldCookie(t *testing.T) {
 func TestRotateCookieSecret_GraceExpiresAfterOneHour(t *testing.T) {
 	h := testHandler()
 	h.logger = nil
-	if err := h.EnableCookies(); err != nil {
-		t.Fatalf("EnableCookies: %v", err)
-	}
+	h.EnableCookies()
 
 	clientCookie := []byte{0xaa, 0xbb, 0xcc, 0xdd, 0xee, 0xff, 0x01, 0x02}
 	clientIP := "192.0.2.99"

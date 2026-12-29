@@ -4,18 +4,20 @@ package web
 
 import (
 	"os"
-	"path/filepath"
 	"syscall"
 )
 
+// updateExec replaces the process image; tests cannot let it.
+var updateExec = syscall.Exec
+
 func restartSelf() error {
-	exe, err := os.Executable()
+	exe, err := updateExecutable()
 	if err != nil {
 		return err
 	}
-	exe, err = filepath.EvalSymlinks(exe)
+	exe, err = updateEvalSymlinks(exe)
 	if err != nil {
 		return err
 	}
-	return syscall.Exec(exe, os.Args, os.Environ())
+	return updateExec(exe, os.Args, os.Environ())
 }

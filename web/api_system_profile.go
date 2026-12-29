@@ -7,6 +7,7 @@ import (
 	"path/filepath"
 	"runtime"
 	runtimemetrics "runtime/metrics"
+	"slices"
 	"sort"
 	"strings"
 	"time"
@@ -126,13 +127,9 @@ func resolveListenIPs(listenAddr string, discoveredIPs []string) []string {
 }
 
 func collectSystemInterfaces() ([]systemInterfaceInfo, []string) {
-	ifaces, err := net.Interfaces()
-	if err != nil {
-		return nil, nil
-	}
+	ifaces, _ := net.Interfaces() // none on error
 
 	result := make([]systemInterfaceInfo, 0, len(ifaces))
-	seenIPs := make(map[string]struct{})
 	var ips []string
 
 	for _, iface := range ifaces {
@@ -154,13 +151,9 @@ func collectSystemInterfaces() ([]systemInterfaceInfo, []string) {
 					ipPart = cidr[:slash]
 				}
 				parsed := net.ParseIP(ipPart)
-				if parsed == nil || parsed.IsLoopback() {
+				if parsed == nil || parsed.IsLoopback() || slices.Contains(ips, ipPart) {
 					continue
 				}
-				if _, ok := seenIPs[ipPart]; ok {
-					continue
-				}
-				seenIPs[ipPart] = struct{}{}
 				ips = append(ips, ipPart)
 			}
 		}
@@ -232,16 +225,7 @@ func readDiskUsage() map[string]interface{} {
 		path = filepath.Dir(exe)
 	}
 
-	total, free, targetPath, err := readDiskUsageBytes(path)
-	if err != nil {
-		return map[string]interface{}{
-			"path":        targetPath,
-			"total_bytes": uint64(0),
-			"free_bytes":  uint64(0),
-			"used_bytes":  uint64(0),
-			"used_pct":    0.0,
-		}
-	}
+	total, free, targetPath, _ := readDiskUsageBytes(path) // zeros on error
 
 	used := uint64(0)
 	usedPct := 0.0

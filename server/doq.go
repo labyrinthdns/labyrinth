@@ -5,6 +5,7 @@ import (
 	"crypto/tls"
 	"encoding/binary"
 	"errors"
+	"fmt"
 	"io"
 	"log/slog"
 	"net"
@@ -42,7 +43,8 @@ func WithDoQIdleTimeout(d time.Duration) DoQOption {
 	}
 }
 
-// WithDoQPipelineMax sets the maximum number of concurrent streams per connection.
+// WithDoQPipelineMax sets the maximum number of queries (streams) served on one
+// connection before it is closed, like WithPipelineMax does for TCP.
 func WithDoQPipelineMax(n int) DoQOption {
 	return func(s *DoQServer) {
 		if n > 0 {
@@ -140,8 +142,9 @@ func (s *DoQServer) Serve(ctx context.Context) error {
 			if ctx.Err() != nil || errors.Is(err, quic.ErrServerClosed) {
 				return nil
 			}
-			s.logger.Error("doq accept error", "error", err)
-			continue
+			// quic-go only fails Accept for good (the socket died), so
+			// retrying would spin. Report it like any other dead listener.
+			return fmt.Errorf("doq accept: %w", err)
 		}
 
 		select {
@@ -161,14 +164,7 @@ func (s *DoQServer) Serve(ctx context.Context) error {
 func (s *DoQServer) handleConnection(ctx context.Context, conn *quic.Conn) {
 	clientAddr := doqAddr{Addr: conn.RemoteAddr()}
 	connCtx, cancel := context.WithCancel(ctx)
-	go func() {
-		select {
-		case <-ctx.Done():
-			_ = conn.CloseWithError(0, "server shutdown")
-		case <-conn.Context().Done():
-		case <-connCtx.Done():
-		}
-	}()
+	go s.closeOnShutdown(ctx, connCtx, conn)
 
 	var workers sync.WaitGroup
 	defer func() {
@@ -191,6 +187,28 @@ func (s *DoQServer) handleConnection(ctx context.Context, conn *quic.Conn) {
 			s.handleStream(str, clientAddr)
 		}(stream)
 	}
+
+	// Stream budget used up. Closing a QUIC connection discards whatever is
+	// still in flight, so let the last answers finish and give the client a
+	// chance to read them and hang up first.
+	workers.Wait()
+	select {
+	case <-conn.Context().Done():
+	case <-connCtx.Done():
+	case <-time.After(s.timeout):
+	}
+}
+
+// closeOnShutdown hangs up when the server stops while conn is being served,
+// so that workers blocked on a stream are released.
+func (s *DoQServer) closeOnShutdown(ctx, connCtx context.Context, conn *quic.Conn) {
+	select {
+	case <-conn.Context().Done():
+	case <-connCtx.Done():
+	}
+	if ctx.Err() != nil { // connCtx descends from ctx
+		_ = conn.CloseWithError(0, "server shutdown")
+	}
 }
 
 // doqAddr preserves the peer's address while reporting the application
@@ -204,6 +222,13 @@ func (doqAddr) Network() string { return "doq" }
 // The DNS message is length-prefixed (2-byte big-endian length, then message),
 // matching the same wire format as DNS over TCP (RFC 1035 §4.2.2 / RFC 9250 §4.3).
 func (s *DoQServer) handleStream(stream *quic.Stream, clientAddr net.Addr) {
+	// See handleDoT: an unrecovered panic here terminates the process.
+	defer func() {
+		if r := recover(); r != nil {
+			s.logger.Error("panic in DoQ handler", "client", clientAddr, "panic", r)
+		}
+	}()
+
 	// Set read deadline for the initial query
 	stream.SetReadDeadline(time.Now().Add(s.timeout))
 
@@ -235,12 +260,8 @@ func (s *DoQServer) handleStream(stream *quic.Stream, clientAddr net.Addr) {
 
 	// Write 2-byte length prefix + response
 	_ = stream.SetWriteDeadline(time.Now().Add(s.timeout))
-	if err := binary.Write(stream, binary.BigEndian, uint16(len(response))); err != nil {
-		return
-	}
-	if _, err := stream.Write(response); err != nil {
-		return
-	}
+	framed := binary.BigEndian.AppendUint16(make([]byte, 0, 2+len(response)), uint16(len(response)))
+	_, _ = stream.Write(append(framed, response...)) // a failed write means the peer is gone
 }
 
 // Close closes the DoQ server listener.

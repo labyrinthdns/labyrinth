@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"net/http"
 	"strings"
+	"time"
 )
 
 // contextKey is the type for context keys used by the web package.
@@ -58,6 +59,10 @@ const MaxRequestBodyBytes = 1 << 20 // 1 MiB
 //     panic. No separate idle-timeout goroutine is needed because the
 //     ping/pong cycle detects silent disconnects within ~20 seconds.
 const MaxWebSocketMessageBytes = 4 << 10 // 4 KiB
+
+// wsKeepalivePingInterval is how often the streaming WebSocket handlers
+// ping an idle peer. A variable so tests can exercise the keepalive path.
+var wsKeepalivePingInterval = 30 * time.Second
 
 // the OOM defence and MUST be applied to every POST/PUT/PATCH route
 // — including unauthenticated ones like /api/auth/login, where an

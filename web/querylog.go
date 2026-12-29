@@ -82,6 +82,11 @@ func NewQueryLog(capacity int) *QueryLog {
 
 // Record adds an entry to the ring buffer and fans out to all subscribers.
 func (ql *QueryLog) Record(entry QueryEntry) {
+	// subMu spans both steps so SubscribeWithRecent sees the entry either in
+	// the ring or on its channel, never in both or neither.
+	ql.subMu.Lock()
+	defer ql.subMu.Unlock()
+
 	ql.mu.Lock()
 	ql.entries[ql.head] = entry
 	ql.head = (ql.head + 1) % ql.capacity
@@ -91,7 +96,6 @@ func (ql *QueryLog) Record(entry QueryEntry) {
 	ql.mu.Unlock()
 
 	// Fan-out to subscribers (non-blocking send)
-	ql.subMu.Lock()
 	for _, ch := range ql.subs {
 		select {
 		case ch <- entry:
@@ -99,7 +103,6 @@ func (ql *QueryLog) Record(entry QueryEntry) {
 			// Drop if subscriber is slow
 		}
 	}
-	ql.subMu.Unlock()
 }
 
 // Recent returns the last n entries in chronological order.
@@ -128,18 +131,25 @@ func (ql *QueryLog) Recent(n int) []QueryEntry {
 // read loop exits immediately — the client gets a clean disconnect instead of a
 // silently-dropped subscription.
 func (ql *QueryLog) Subscribe() (uint64, <-chan QueryEntry) {
+	id, ch, _ := ql.SubscribeWithRecent(0)
+	return id, ch
+}
+
+// SubscribeWithRecent is Subscribe plus the last n entries. The channel
+// continues exactly where those entries end.
+func (ql *QueryLog) SubscribeWithRecent(n int) (uint64, <-chan QueryEntry, []QueryEntry) {
 	ql.subMu.Lock()
+	defer ql.subMu.Unlock()
+	recent := ql.Recent(n)
 	if len(ql.subs) >= MaxQueryLogSubscribers {
-		ql.subMu.Unlock()
 		closed := make(chan QueryEntry)
 		close(closed)
-		return 0, closed
+		return 0, closed, recent
 	}
 	id := ql.nextSub.Add(1)
 	ch := make(chan QueryEntry, 128)
 	ql.subs[id] = ch
-	ql.subMu.Unlock()
-	return id, ch
+	return id, ch, recent
 }
 
 // Unsubscribe removes a subscriber and closes its channel. id=0 is the

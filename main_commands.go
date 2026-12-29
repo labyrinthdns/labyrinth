@@ -13,6 +13,10 @@ func printVersion() {
 		version, buildTime, goVersion, runtime.GOOS, runtime.GOARCH)
 }
 
+// runAsDaemon is handleDaemonCommand's result in the background process of
+// "daemon start": no exit code, but the instruction to go on and serve.
+const runAsDaemon = -1
+
 func handleDaemonCommand(args []string, configPath string) int {
 	cfg, err := config.Load(configPath)
 	if err != nil {
@@ -36,8 +40,8 @@ func handleDaemonCommand(args []string, configPath string) int {
 			fmt.Fprintf(os.Stderr, "error: %v\n", err)
 			return 1
 		}
-		if !isDaemon {
-			return 0
+		if isDaemon {
+			return runAsDaemon
 		}
 	case "stop":
 		if err := stopDaemonProcess(pidFile); err != nil {

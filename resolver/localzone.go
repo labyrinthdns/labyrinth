@@ -165,6 +165,44 @@ func (t *LocalZoneTable) Zones() []LocalZone {
 	return out
 }
 
+// maxLocalCNAMEChain bounds CNAME chasing inside the local table so a loop
+// (a -> b -> a) configured by mistake terminates.
+const maxLocalCNAMEChain = 8
+
+// cnameAnswer implements RFC 1034 §3.6.2 for local data: when name owns a
+// CNAME and the query is for some other type, the answer is the CNAME,
+// followed by whatever the target resolves to when the target is itself
+// local data. A target outside the local table is left for the resolver
+// to chase (see Resolver.chaseLocalCNAME). Returns nil when name owns no
+// CNAME or the query is for CNAME/ANY itself.
+func (t *LocalZoneTable) cnameAnswer(zone *LocalZone, name string, qtype uint16, depth int) *ResolveResult {
+	if qtype == dns.TypeCNAME || qtype == dns.TypeANY {
+		return nil
+	}
+	cname := matchRecords(zone.Records, name, dns.TypeCNAME)
+	if len(cname) == 0 {
+		return nil
+	}
+	res := &ResolveResult{Answers: cname[:1], RCODE: dns.RCodeNoError}
+	target, _, err := dns.DecodeName(cname[0].RData, 0)
+	if err != nil || depth >= maxLocalCNAMEChain {
+		return res
+	}
+	target = normalizeName(target)
+	tz := t.findZone(target)
+	if tz == nil || (tz.Type != LocalStatic && tz.Type != LocalTransparent) {
+		return res
+	}
+	next := matchRecords(tz.Records, target, qtype)
+	if len(next) == 0 {
+		if sub := t.cnameAnswer(tz, target, qtype, depth+1); sub != nil {
+			next = sub.Answers
+		}
+	}
+	res.Answers = append(res.Answers, next...)
+	return res
+}
+
 // lookupStatic returns matching records or NXDOMAIN.
 func (t *LocalZoneTable) lookupStatic(zone *LocalZone, name string, qtype uint16) *ResolveResult {
 	records := matchRecords(zone.Records, name, qtype)
@@ -173,6 +211,9 @@ func (t *LocalZoneTable) lookupStatic(zone *LocalZone, name string, qtype uint16
 			Answers: records,
 			RCODE:   dns.RCodeNoError,
 		}
+	}
+	if res := t.cnameAnswer(zone, name, qtype, 0); res != nil {
+		return res
 	}
 	// Check if the name exists at all (any type).
 	for _, r := range zone.Records {
@@ -219,7 +260,7 @@ func (t *LocalZoneTable) lookupTransparent(zone *LocalZone, name string, qtype u
 			RCODE:   dns.RCodeNoError,
 		}
 	}
-	return nil
+	return t.cnameAnswer(zone, name, qtype, 0)
 }
 
 // matchRecords finds records matching both name and type, returning them as
@@ -272,7 +313,8 @@ var localZoneTypes = map[string]uint16{
 	"CAA":   dns.TypeCAA,
 }
 
-// ParseLocalRecord parses a string in "name TYPE rdata" format into a LocalRecord.
+// ParseLocalRecord parses a string in "name [TTL] [IN] TYPE rdata" format into
+// a LocalRecord. TTL defaults to 3600.
 // Examples:
 //
 //	"localhost. A 127.0.0.1"
@@ -281,6 +323,7 @@ var localZoneTypes = map[string]uint16{
 //	"example.com. TXT \"hello world\""
 //	"example.com. MX 10 mail.example.com."
 //	"1.0.0.127.in-addr.arpa. PTR localhost."
+//	"www.example.com. 300 IN A 192.0.2.1"
 func ParseLocalRecord(s string) (*LocalRecord, error) {
 	s = strings.TrimSpace(s)
 	parts := strings.Fields(s)
@@ -289,14 +332,30 @@ func ParseLocalRecord(s string) (*LocalRecord, error) {
 	}
 
 	name := normalizeName(parts[0])
-	typeName := strings.ToUpper(parts[1])
+
+	// Optional TTL and class between owner and type, in either order, as in
+	// Unbound local-data and BIND master files: "name [TTL] [IN] TYPE rdata".
+	ttl := uint32(3600) // default TTL for local records
+	i := 1
+	for seenTTL, seenClass := false, false; i < len(parts)-2; i++ {
+		if n, err := strconv.ParseUint(parts[i], 10, 32); err == nil && !seenTTL {
+			ttl, seenTTL = uint32(n), true
+			continue
+		}
+		if strings.EqualFold(parts[i], "IN") && !seenClass {
+			seenClass = true
+			continue
+		}
+		break
+	}
+	typeName := strings.ToUpper(parts[i])
 
 	qtype, ok := localZoneTypes[typeName]
 	if !ok {
 		return nil, fmt.Errorf("local record: unsupported type %q", typeName)
 	}
 
-	rdataStr := strings.Join(parts[2:], " ")
+	rdataStr := strings.Join(parts[i+1:], " ")
 
 	rdata, err := encodeRData(qtype, rdataStr)
 	if err != nil {
@@ -307,7 +366,7 @@ func ParseLocalRecord(s string) (*LocalRecord, error) {
 		Name:  name,
 		Type:  qtype,
 		RData: rdata,
-		TTL:   3600, // default TTL for local records
+		TTL:   ttl,
 	}, nil
 }
 
@@ -326,15 +385,12 @@ func encodeRData(qtype uint16, s string) ([]byte, error) {
 		return []byte(ip4), nil
 
 	case dns.TypeAAAA:
+		// A dotted-quad also parses, and would be published as ::ffff:a.b.c.d.
 		ip := net.ParseIP(s)
-		if ip == nil {
+		if ip == nil || !strings.Contains(s, ":") {
 			return nil, fmt.Errorf("invalid IPv6 address: %q", s)
 		}
-		ip6 := ip.To16()
-		if ip6 == nil {
-			return nil, fmt.Errorf("not an IPv6 address: %q", s)
-		}
-		return []byte(ip6), nil
+		return []byte(ip.To16()), nil
 
 	case dns.TypeCNAME, dns.TypePTR:
 		// Encode as uncompressed wire-format domain name.

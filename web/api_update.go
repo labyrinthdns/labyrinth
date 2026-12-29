@@ -394,10 +394,7 @@ func checkForUpdate() (*UpdateInfo, error) {
 	latestVersion := strings.TrimPrefix(release.TagName, "v")
 	currentVersion := strings.TrimPrefix(Version, "v")
 
-	assetName := fmt.Sprintf("labyrinth-%s-%s", runtime.GOOS, runtime.GOARCH)
-	if runtime.GOOS == "windows" {
-		assetName += ".exe"
-	}
+	assetName := releaseAssetName(runtime.GOOS, runtime.GOARCH)
 
 	// dev builds always show update available if there's a release
 	updateAvailable := false
@@ -548,6 +545,15 @@ func secureCompareHex(a, b string) bool {
 	return diff == 0
 }
 
+// releaseAssetName is the name the release workflow gives a platform's binary.
+func releaseAssetName(goos, goarch string) string {
+	name := "labyrinth-" + goos + "-" + goarch
+	if goos == "windows" {
+		name += ".exe"
+	}
+	return name
+}
+
 // compareSemver compares two semantic version strings.
 // Returns -1 if a < b, 0 if a == b, 1 if a > b.
 func compareSemver(a, b string) int {
@@ -570,9 +576,6 @@ func parseSemverParts(v string) [3]int {
 	var parts [3]int
 	segments := strings.SplitN(v, ".", 3)
 	for i, seg := range segments {
-		if i >= 3 {
-			break
-		}
 		// Strip any pre-release suffix (e.g., "1-rc1" -> "1")
 		if idx := strings.IndexAny(seg, "-+"); idx >= 0 {
 			seg = seg[:idx]

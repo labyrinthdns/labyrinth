@@ -641,10 +641,7 @@ func TestPushTimeSeries(t *testing.T) {
 			QueryLogBuffer: 100,
 		},
 	}
-	srv, err := NewAdminServer(cfg, c, m, nil, logger, nil)
-	if err != nil {
-		t.Fatal(err)
-	}
+	srv := NewAdminServer(cfg, c, m, nil, logger, nil)
 
 	// Record data.
 	srv.timeSeries.Record(true, 1.0, false)

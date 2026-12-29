@@ -101,12 +101,13 @@ func budgetFrom(budget []*cryptoBudget) *cryptoBudget {
 // A 127-label name (the RFC 1034 §3.1 theoretical maximum) would
 // cost 128 round-trips per validation; an attacker pointing many
 // queries at us could weaponise this. Real DNSSEC-signed zones top
-// out around 5-7 labels (e.g. www.api.staging.eu-west.example.com.);
-// 32 is a comfortable margin above any legitimate depth and far
-// below the RFC-1034 maximum. Beyond the cap the validator returns
+// out around 5-7 labels (e.g. www.api.staging.eu-west.example.com.),
+// but proving that an IPv6 PTR name (34 labels, a chain of 35) lies
+// in an unsigned zone walks the name itself; 40 covers that and stays
+// far below the RFC-1034 maximum. Beyond the cap the walker returns
 // Indeterminate — the chain "could not be completed" — rather than
 // Bogus (no signature failed) or Insecure (no positive denial).
-const maxTrustChainDepth = 32
+const maxTrustChainDepth = 40
 
 // MaxTrustChainDepth exposes the chain-depth cap value (see the
 // constant above). Surfaced through /api/dnssec so the UI's safety-
@@ -378,6 +379,15 @@ type Validator struct {
 	// outcome. Surfaced via NTAMatches() for the observability layer.
 	ntaMatches atomic.Int64
 
+	// insecureZones remembers authenticated insecure delegations (zone →
+	// expiry) so unsigned answers from the same zone do not each cost a DS
+	// lookup. Guarded by mu.
+	insecureZones map[string]time.Time
+
+	// operatorZone reports names the operator pointed at specific servers
+	// (stub zones). See SetOperatorZones.
+	operatorZone func(name string) bool
+
 	// rolloverValidates counts successful validations where at least one
 	// prior RRSIG candidate was skipped (expired, not-yet-valid, algorithm
 	// mismatch, missing DNSKEY). An active zone algorithm rollover (RFC
@@ -399,7 +409,112 @@ func NewValidator(querier Querier, logger *slog.Logger) *Validator {
 		keyCache:       make(map[string]*dnskeyCache),
 		inflightDNSKEY: make(map[string]*inflightFetch),
 		inflightDS:     make(map[string]*inflightFetch),
+		insecureZones:  make(map[string]time.Time),
 	}
+}
+
+// SetOperatorZones installs a predicate for names served by servers the
+// operator configured by hand. Such zones are often internal names that the
+// public tree denies, so missing signatures there are not held against them.
+// Must be called before the validator is in use.
+func (v *Validator) SetOperatorZones(match func(name string) bool) {
+	v.operatorZone = match
+}
+
+// maxInsecureZones bounds insecureZones; maxInsecureZoneTTL bounds how long an
+// entry may outlive the zone being signed.
+const (
+	maxInsecureZones   = 50_000
+	maxInsecureZoneTTL = time.Hour
+)
+
+// ForRetry returns a validator with v's policy but none of its cached keys,
+// reading DNSKEY and DS records through q. Use it to judge a second answer after
+// a Bogus one: the first verdict may rest on records from the same bad server.
+func (v *Validator) ForRetry(q Querier) *Validator {
+	n := NewValidator(q, v.logger)
+	n.trustAnchors = v.trustAnchors
+	n.operatorZone = v.operatorZone
+	n.allowSHA1.Store(v.allowSHA1.Load())
+	n.ntaStore.Store(v.ntaStore.Load())
+	return n
+}
+
+// ForgetKeys drops the cached DNSKEY RRsets of name and the zones above it.
+func (v *Validator) ForgetKeys(name string) {
+	v.mu.Lock()
+	defer v.mu.Unlock()
+	for _, zone := range buildZoneChain(name) {
+		delete(v.keyCache, zone)
+	}
+}
+
+// storeInsecureZone records an authenticated denial of zone's DS for as long
+// as the shortest-lived record of the proof.
+func (v *Validator) storeInsecureZone(zone string, proof []dns.ResourceRecord) {
+	ttl := maxInsecureZoneTTL
+	for _, rr := range proof {
+		ttl = min(ttl, time.Duration(rr.TTL)*time.Second)
+	}
+	v.mu.Lock()
+	defer v.mu.Unlock()
+	if len(v.insecureZones) >= maxInsecureZones {
+		clear(v.insecureZones) // costs at most one DS lookup per zone again
+	}
+	v.insecureZones[strings.ToLower(normalizeName(zone))] = time.Now().Add(ttl)
+}
+
+// underInsecureZone reports whether name is at or below a remembered insecure
+// delegation.
+func (v *Validator) underInsecureZone(name string) bool {
+	now := time.Now()
+	v.mu.RLock()
+	defer v.mu.RUnlock()
+	for _, zone := range buildZoneChain(strings.ToLower(name)) {
+		if now.Before(v.insecureZones[zone]) {
+			return true
+		}
+	}
+	return false
+}
+
+// settleUnauthenticated decides about a response that no usable signature
+// vouches for: signatures absent, only of kinds we cannot verify, or made by
+// keys the zone does not publish. All of that is under the control of whoever
+// sent the response, so it is acceptable only where the DS chain does not
+// require signatures (RFC 4035 §4.3, §5.2; Unbound's harden-dnssec-stripped).
+// verdict and reason are the ones to keep where the check does not apply.
+//
+// A chain that cannot be determined (DS or DNSKEY lookup failed) does not
+// excuse the response either: whoever strips the signatures can drop those
+// lookups too. The one exception is a denial the parent did sign, but with more
+// NSEC3 iterations than we compute, which RFC 9276 §3.2 treats as insecure.
+func (v *Validator) settleUnauthenticated(qname string, qtype uint16, verdict ValidationResult, reason FailureReason) (ValidationResult, FailureReason) {
+	if qtype == dns.TypeRRSIG { // signatures are not themselves signed
+		return verdict, reason
+	}
+	if v.operatorZone != nil && v.operatorZone(qname) {
+		return verdict, reason
+	}
+	if v.underInsecureZone(qname) {
+		return Insecure, reason
+	}
+	// Below the depth cap only the ancestors are walked: a longer name must
+	// not be a way around the check.
+	zones := buildZoneChain(qname)
+	zone := zones[min(len(zones), maxTrustChainDepth)-1]
+	// A budget of its own, so junk signatures in the response cannot use up
+	// what the proof needs.
+	chain, chainReason := v.validateTrustChainForKeyReason(zone, nil, nil, nil, &cryptoBudget{max: maxCryptoVerifyPerResponse})
+	switch {
+	case chain == Insecure, chainReason == ReasonNSEC3Iterations:
+		return Insecure, reason
+	case chain == Indeterminate:
+		v.logger.Debug("unauthenticated response and no way to tell whether the zone is signed", "qname", qname, "qtype", qtype)
+		return Bogus, ReasonChainUnavailable
+	}
+	v.logger.Debug("unauthenticated response in a signed zone", "qname", qname, "qtype", qtype)
+	return Bogus, reasonOr(reason, ReasonRRSIGsMissing)
 }
 
 // SetNTAStore wires a Negative Trust Anchor (RFC 7646) registry into
@@ -428,10 +543,9 @@ func (v *Validator) GetOrCreateNTAStore() *NTAStore {
 	if store := v.ntaStore.Load(); store != nil {
 		return store
 	}
-	fresh := NewNTAStore()
-	if v.ntaStore.CompareAndSwap(nil, fresh) {
-		return fresh
-	}
+	// Whichever goroutine wins the CAS, every caller returns the one
+	// installed store.
+	v.ntaStore.CompareAndSwap(nil, NewNTAStore())
 	return v.ntaStore.Load()
 }
 
@@ -634,6 +748,9 @@ func (v *Validator) validateResponseImpl(response *dns.Message, qname string, qt
 		reason := ReasonNone
 		if verdict == Bogus {
 			reason = ReasonOther
+			if len(filterRRSet(response.Authority, dns.TypeRRSIG)) == 0 {
+				reason = ReasonRRSIGsMissing
+			}
 		}
 		return verdict, steps, reason
 	}
@@ -666,10 +783,11 @@ func (v *Validator) validateResponseImpl(response *dns.Message, qname string, qt
 		}
 	}
 
-	// No RRSIG records at all means unsigned (insecure) zone.
+	// No RRSIG at all: fine for an unsigned zone, stripped otherwise.
 	if len(rrsigs) == 0 {
-		push(ValidationStep{Stage: "no-rrsigs", Outcome: "insecure", Detail: "answer section has no RRSIG"})
-		return Insecure, steps, ReasonNone
+		verdict, reason := v.settleUnauthenticated(qname, qtype, Insecure, ReasonNone)
+		push(ValidationStep{Stage: "no-rrsigs", Outcome: verdictToOutcome(verdict), Detail: "answer section has no RRSIG"})
+		return verdict, steps, reason
 	}
 
 	// RFC 4035 §5.3.3: a Secure RRset is one for which AT LEAST ONE valid
@@ -924,11 +1042,7 @@ func (v *Validator) validateResponseImpl(response *dns.Message, qname string, qt
 			}
 			if result == Bogus {
 				sawBogus = true
-				if r := chainReasons[chainKey]; r != ReasonNone {
-					setBogusReason(r)
-				} else {
-					setBogusReason(ReasonOther)
-				}
+				setBogusReason(reasonOr(chainReasons[chainKey], ReasonOther))
 			} else {
 				sawIndeterminate = true
 				setIndetReason(ReasonDNSKEYMissing)
@@ -962,18 +1076,19 @@ func (v *Validator) validateResponseImpl(response *dns.Message, qname string, qt
 	}
 
 	// All RRSIGs were skipped because they used weak (rejected) algorithms.
-	// Per RFC 8624 §3.1, treat as insecure: the zone is effectively unsigned
-	// from this validator's perspective. The unsupported-algorithm signal is
+	// Per RFC 8624 §3.1, treat as insecure when the zone itself offers nothing
+	// better: it is effectively unsigned from this validator's perspective. The unsupported-algorithm signal is
 	// still useful to emit as EDE 1 — clients deciding whether to retry with
 	// a different resolver should know the answer is unsigned-by-policy here.
 	if usableRRSIGs == 0 {
-		v.logger.Debug("all RRSIGs used weak algorithms; treating as insecure",
+		v.logger.Debug("all RRSIGs used weak algorithms",
 			"qname", qname, "qtype", qtype)
 		reason := ReasonNone
 		if sawUnsupportedAlg {
 			reason = ReasonUnsupportedDNSKEYAlgo
 		}
-		return Insecure, steps, reason
+		verdict, reason := v.settleUnauthenticated(qname, qtype, Insecure, reason)
+		return verdict, steps, reason
 	}
 
 	// Island of security / unsigned delegation: the answer carries local
@@ -997,10 +1112,8 @@ func (v *Validator) validateResponseImpl(response *dns.Message, qname string, qt
 	if sawBogus {
 		return Bogus, steps, bogusReason
 	}
-	if sawIndeterminate {
-		return Indeterminate, steps, indetReason
-	}
-	return Indeterminate, steps, indetReason
+	verdict, reason := v.settleUnauthenticated(qname, qtype, Indeterminate, indetReason)
+	return verdict, steps, reason
 }
 
 func verdictToOutcome(v ValidationResult) string {
@@ -1182,8 +1295,9 @@ func (v *Validator) validateTrustChainForKeyReason(zone string, dnskeys, dnskeyS
 				// it can downgrade the chain to Insecure. Without this
 				// check, a spoofed empty DS reply downgrades any secure
 				// child to Insecure for the cache lifetime.
-				ok := v.verifyDSDenial(chainZone, parentZone, parentKeys, denialAuth, cb)
+				ok, tooManyIterations := v.dsDenial(chainZone, parentZone, parentKeys, denialAuth, cb)
 				if ok {
+					v.storeInsecureZone(chainZone, denialAuth)
 					v.logger.Debug("authenticated insecure delegation",
 						"zone", chainZone, "parent", parentZone)
 					return Insecure, ReasonNone
@@ -1202,6 +1316,9 @@ func (v *Validator) validateTrustChainForKeyReason(zone string, dnskeys, dnskeyS
 				}
 				v.logger.Debug("empty DS response without authenticated denial — treating as Bogus",
 					"zone", chainZone, "parent", parentZone)
+				if tooManyIterations {
+					return Bogus, ReasonNSEC3Iterations
+				}
 				return Bogus, ReasonOther
 			}
 
@@ -1601,12 +1718,20 @@ func (v *Validator) isAuthenticatedCoveredName(childZone, parentZone string, par
 // parentKeys. A false return must be treated as Bogus by the caller (signed
 // chain with a forged/missing parent denial).
 func (v *Validator) verifyDSDenial(childZone, parentZone string, parentKeys []dns.ResourceRecord, authority []dns.ResourceRecord, budget ...*cryptoBudget) bool {
+	ok, _ := v.dsDenial(childZone, parentZone, parentKeys, authority, budget...)
+	return ok
+}
+
+// dsDenial is verifyDSDenial that also reports when the parent did sign an
+// NSEC3 proof but with an iteration count we refuse to compute (RFC 9276 §3.2),
+// so the delegation could be neither proven nor disproven.
+func (v *Validator) dsDenial(childZone, parentZone string, parentKeys []dns.ResourceRecord, authority []dns.ResourceRecord, budget ...*cryptoBudget) (proven, tooManyIterations bool) {
 	cb := budgetFrom(budget)
 	// Defense in depth: if we have no parent keys (e.g. trust-anchor
 	// fast-path issue), refuse the denial — an unverified Insecure
 	// downgrade is what we are trying to prevent.
 	if len(parentKeys) == 0 {
-		return false
+		return false, false
 	}
 
 	// Collect RRSIGs, NSEC, NSEC3 from the authority section, alongside the
@@ -1653,7 +1778,7 @@ func (v *Validator) verifyDSDenial(childZone, parentZone string, parentKeys []dn
 	if len(rrsigs) == 0 {
 		// An unsigned empty DS reply cannot prove anything; this is the
 		// classic downgrade-attempt shape.
-		return false
+		return false, false
 	}
 
 	// Validate each RRSIG against parentKeys, recording which (owner, type)
@@ -1710,7 +1835,7 @@ func (v *Validator) verifyDSDenial(childZone, parentZone string, parentKeys []dn
 	}
 
 	if len(authenticated) == 0 {
-		return false
+		return false, false
 	}
 
 	// Path 1: NSEC at childZone with DS absent.
@@ -1734,13 +1859,13 @@ func (v *Validator) verifyDSDenial(childZone, parentZone string, parentKeys []dn
 		// absence is the load-bearing fact; we just want a sanity check
 		// that we aren't looking at an unrelated NSEC.
 		if nsecHasType(&n.NSECRecord, dns.TypeNS) {
-			return true
+			return true, false
 		}
 	}
 
 	// Path 2 & 3: NSEC3 forms.
 	if len(nsec3WithOwners) == 0 {
-		return false
+		return false, false
 	}
 	// Restrict to authenticated NSEC3 records.
 	verified := make([]NSEC3RecordWithOwner, 0, len(nsec3WithOwners))
@@ -1753,15 +1878,15 @@ func (v *Validator) verifyDSDenial(childZone, parentZone string, parentKeys []dn
 		}
 	}
 	if len(verified) == 0 {
-		return false
+		return false, false
 	}
 	ok, err := VerifyNSEC3DenialDSAbsent(childZone, verified)
 	if err != nil {
 		v.logger.Debug("NSEC3 DS-denial verification error",
 			"zone", childZone, "error", err)
-		return false
+		return false, errors.Is(err, errTooManyIterations)
 	}
-	return ok
+	return ok, false
 }
 
 // verifyAgainstTrustAnchors checks if any DNSKEY for the root zone matches
@@ -1976,6 +2101,9 @@ func (v *Validator) fetchDNSKEYRRSet(zone string) ([]dns.ResourceRecord, []dns.R
 	inf := &inflightFetch{done: make(chan struct{})}
 	v.inflightDNSKEY[normalized] = inf
 	v.inflightMu.Unlock()
+	if afterDNSKEYSlotReserved != nil {
+		afterDNSKEYSlotReserved(normalized)
+	}
 
 	// Always close the done channel and clear inflight slot on exit so
 	// followers unblock and a future cache miss starts a fresh fetch.
@@ -2364,6 +2492,10 @@ func isInBailiwick(qname, signer string) bool {
 func (v *Validator) validateDenialResponseN(response *dns.Message, qname string, qtype uint16, budget []*cryptoBudget, nsec3Budget []*nsec3HashBudget) ValidationResult {
 	cb := budgetFrom(budget)
 	nsec3B := nsec3HashBudgetFrom(nsec3Budget)
+	settle := func(verdict ValidationResult) ValidationResult {
+		verdict, _ = v.settleUnauthenticated(qname, qtype, verdict, ReasonNone)
+		return verdict
+	}
 	// Collect RRSIG and NSEC3 records from authority section. We retain the
 	// raw ResourceRecord for NSEC3 entries so that the NSEC3 owner-name hash
 	// (which lives in the RR's owner name, not the parsed RDATA) is
@@ -2430,12 +2562,12 @@ func (v *Validator) validateDenialResponseN(response *dns.Message, qname string,
 	if len(nsec3WithOwners) > MaxNSEC3RecordsPerProof {
 		v.logger.Debug("NSEC3 denial proof carries too many records; refusing",
 			"count", len(nsec3WithOwners), "cap", MaxNSEC3RecordsPerProof)
-		return Indeterminate
+		return settle(Indeterminate)
 	}
 
-	// No RRSIG in authority means unsigned (insecure)
+	// No RRSIG in authority: fine for an unsigned zone, stripped otherwise.
 	if len(rrsigs) == 0 {
-		return Insecure
+		return settle(Insecure)
 	}
 
 	// Validate RRSIG signatures over NSEC3/SOA records, tracking per-owner
@@ -2578,12 +2710,12 @@ func (v *Validator) validateDenialResponseN(response *dns.Message, qname string,
 	}
 
 	// If every authority RRSIG over NSEC3/SOA used a weak algorithm and was
-	// skipped, we have no verified signatures — the zone is effectively
-	// unsigned from this validator's perspective. Treat as Insecure.
+	// skipped, we have no verified signatures. That is Insecure only if the
+	// zone itself offers nothing better.
 	if usableRRSIGs == 0 {
 		v.logger.Debug("denial response: all authority RRSIGs used weak algorithms",
 			"qname", qname, "qtype", qtype)
-		return Insecure
+		return settle(Insecure)
 	}
 
 	// If not a single (owner, type) RRset was authenticated, the denial
@@ -2604,7 +2736,7 @@ func (v *Validator) validateDenialResponseN(response *dns.Message, qname string,
 			return Bogus
 		}
 		if sawIndeterminate {
-			return Indeterminate
+			return settle(Indeterminate)
 		}
 		// Signatures present but none matched any rrset we have.
 		return Bogus
@@ -2659,12 +2791,9 @@ func (v *Validator) validateDenialResponseN(response *dns.Message, qname string,
 		}
 	}
 	if len(verifiedNSECs) > 0 {
-		denied, err := VerifyNSECDenial(qname, qtype, response.Header.RCODE(), verifiedNSECs)
-		if err != nil {
-			v.logger.Debug("NSEC denial verification error",
-				"qname", qname, "error", err)
-			return Indeterminate
-		}
+		// VerifyNSECDenial errors only on an empty record list, excluded
+		// by the length check above.
+		denied, _ := VerifyNSECDenial(qname, qtype, response.Header.RCODE(), verifiedNSECs)
 		if denied {
 			v.logger.Debug("NSEC denial proof valid", "qname", qname)
 			return Secure
@@ -2734,3 +2863,17 @@ func nsec3OwnerHashFromName(name string) ([]byte, error) {
 	}
 	return nsec3StringToHash(label)
 }
+
+// reasonOr returns r, or fallback when r is ReasonNone, so a Bogus verdict is
+// never reported without a reason.
+func reasonOr(r, fallback FailureReason) FailureReason {
+	if r == ReasonNone {
+		return fallback
+	}
+	return r
+}
+
+// afterDNSKEYSlotReserved, when set by tests, runs after fetchDNSKEYRRSet has
+// reserved the in-flight slot and before it re-checks the cache — the window
+// in which another fetch can populate the cache.
+var afterDNSKEYSlotReserved func(zone string)

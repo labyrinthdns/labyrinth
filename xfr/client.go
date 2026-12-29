@@ -53,6 +53,15 @@ const (
 	defaultTCPPort = "53"
 	defaultTimeout = 30 * time.Second
 
+	// maxUnsignedXFRMessages is how many consecutive unsigned messages a
+	// TSIG-protected transfer may carry: RFC 8945 §5.3.1 requires a TSIG on
+	// at least every 100th message.
+	maxUnsignedXFRMessages = 99
+)
+
+// Stream bounds. Variables only so tests can exercise them without
+// generating millions of records.
+var (
 	// maxXFRMessages bounds the stream. A primary that never sends the
 	// closing SOA would otherwise hold this client in the read loop for as
 	// long as it kept dribbling messages.
@@ -63,11 +72,6 @@ const (
 	// of memory with a stream that is individually well-formed at every
 	// step. Large real zones (a ccTLD) are comfortably under this.
 	maxXFRRecords = 5_000_000
-
-	// maxUnsignedXFRMessages is how many consecutive unsigned messages a
-	// TSIG-protected transfer may carry: RFC 8945 §5.3.1 requires a TSIG on
-	// at least every 100th message.
-	maxUnsignedXFRMessages = 99
 )
 
 var (
@@ -228,11 +232,7 @@ func dial(ctx context.Context, addr string, cfg ClientConfig) (net.Conn, error) 
 
 // runTransfer sends the query and consumes the response stream.
 func runTransfer(conn net.Conn, cfg ClientConfig, qtype uint16, serial uint32) (*Result, error) {
-	txID, err := randomTXID()
-	if err != nil {
-		return nil, err
-	}
-
+	txID := randomTXID()
 	query, err := buildQuery(txID, cfg.Zone, qtype, serial)
 	if err != nil {
 		return nil, err
@@ -357,7 +357,7 @@ func readStream(conn net.Conn, cfg ClientConfig, txID uint16, qtype uint16, aske
 		}
 
 		if soaSeen >= 2 {
-			if qtype == dns.TypeIXFR && records[1].Type == dns.TypeSOA {
+			if qtype == dns.TypeIXFR && records[0].Type == dns.TypeSOA && records[1].Type == dns.TypeSOA {
 				finalSerial, err := soaSerial(records[0])
 				if err != nil {
 					return nil, err
@@ -509,9 +509,7 @@ func parseIXFR(records []dns.ResourceRecord) (*Result, error) {
 			}
 			continue
 		}
-		if current == nil {
-			return nil, errors.New("xfr: IXFR record outside any version step")
-		}
+		// current is set: body[0] is records[1], an SOA (checked above).
 		if inAdd {
 			current.Added = append(current.Added, rr)
 		} else {
@@ -538,10 +536,7 @@ func buildQuery(txID uint16, zone string, qtype uint16, serial uint32) ([]byte, 
 	}
 
 	if qtype == dns.TypeIXFR {
-		rdata, err := minimalSOARData(zone, serial)
-		if err != nil {
-			return nil, err
-		}
+		rdata := minimalSOARData(zone, serial)
 		msg.Authority = []dns.ResourceRecord{{
 			Name:     zone,
 			Type:     dns.TypeSOA,
@@ -564,7 +559,7 @@ func buildQuery(txID uint16, zone string, qtype uint16, serial uint32) ([]byte, 
 // minimalSOARData builds the SOA RDATA for an IXFR query. Only the serial is
 // meaningful — RFC 1995 §3 says the other fields are ignored by the server —
 // so MNAME and RNAME are the zone apex and the timers are zero.
-func minimalSOARData(zone string, serial uint32) ([]byte, error) {
+func minimalSOARData(zone string, serial uint32) []byte {
 	mname := dns.BuildPlainName(zone)
 	rname := dns.BuildPlainName(zone)
 	timers := make([]byte, 20)
@@ -572,7 +567,7 @@ func minimalSOARData(zone string, serial uint32) ([]byte, error) {
 
 	out := append([]byte{}, mname...)
 	out = append(out, rname...)
-	return append(out, timers...), nil
+	return append(out, timers...)
 }
 
 func soaSerial(rr dns.ResourceRecord) (uint32, error) {
@@ -613,12 +608,12 @@ func normaliseName(n string) string {
 	return string(buf)
 }
 
-func randomTXID() (uint16, error) {
+// randomTXID returns an unpredictable transaction ID. crypto/rand.Read never
+// returns an error (it aborts the program instead, since Go 1.24).
+func randomTXID() uint16 {
 	var b [2]byte
-	if _, err := rand.Read(b[:]); err != nil {
-		return 0, fmt.Errorf("xfr: transaction ID: %w", err)
-	}
-	return binary.BigEndian.Uint16(b[:]), nil
+	rand.Read(b[:])
+	return binary.BigEndian.Uint16(b[:])
 }
 
 func writeMessage(conn net.Conn, wire []byte, timeout time.Duration) error {

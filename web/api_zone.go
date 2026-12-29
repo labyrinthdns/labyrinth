@@ -1,7 +1,6 @@
 package web
 
 import (
-	"encoding/json"
 	"fmt"
 	"net/http"
 	"strings"
@@ -36,8 +35,9 @@ func (s *AdminServer) handleZoneList(w http.ResponseWriter, r *http.Request) {
 
 	var out []zoneInfo
 
-	// Local zones (the most useful view for the operator).
-	if lz := s.resolver.LocalZones(); lz != nil {
+	// Local zones (the most useful view for the operator). A nil resolver
+	// (early startup, resolver-less admin server) simply has no zones.
+	if lz := s.localZones(); lz != nil {
 		for _, z := range lz.Zones() {
 			out = append(out, zoneInfo{
 				Name:   z.Name,
@@ -55,10 +55,7 @@ func (s *AdminServer) handleZoneList(w http.ResponseWriter, r *http.Request) {
 	// only what is local. A future iteration can read them from
 	// config on the admin server if there is demand.
 
-	w.Header().Set("Content-Type", "application/json; charset=utf-8")
-	if err := json.NewEncoder(w).Encode(out); err != nil {
-		s.logger.Error("encode zone list", "error", err)
-	}
+	jsonResponse(w, http.StatusOK, out)
 }
 
 // localZoneTypeName returns the operator-facing string for a
@@ -97,6 +94,15 @@ func sourceFromRecords(z resolver.LocalZone) string {
 	return "static"
 }
 
+// localZones returns the resolver's local-zone table, or nil when the admin
+// server has no resolver. (*LocalZoneTable)(nil) is safe to query.
+func (s *AdminServer) localZones() *resolver.LocalZoneTable {
+	if s.resolver == nil {
+		return nil
+	}
+	return s.resolver.LocalZones()
+}
+
 // handleZoneExport serves GET /api/zones/:name/export. The response
 // is the zone's records in BIND master-file format (RFC 1035 §5),
 // produced by dns.FormatZone. The Content-Type is text/plain with
@@ -127,7 +133,7 @@ func (s *AdminServer) handleZoneExport(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	lz := s.resolver.LocalZones()
+	lz := s.localZones()
 	zone := lz.FindZone(name)
 	if zone == nil {
 		http.Error(w, fmt.Sprintf("zone %q not found", name), http.StatusNotFound)

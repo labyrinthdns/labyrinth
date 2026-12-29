@@ -40,10 +40,9 @@ type tsClientUpdate struct {
 
 // validTSSubscriptions defines the allowed (window → interval[]) combos.
 var validTSSubscriptions = map[string][]string{
-	"live": {"1s"},
-	"15m":  {"1m"},
-	"1h":   {"2m", "5m"},
-	"24h":  {"15m", "30m", "1h"},
+	"15m": {"1m"},
+	"1h":  {"2m", "5m"},
+	"24h": {"15m", "30m", "1h"},
 }
 
 // parseTSSubscription validates and builds a tsSubscription from string params.
@@ -89,25 +88,9 @@ func parseTSSubscription(mode, windowStr, intervalStr string) (*tsSubscription, 
 		return nil, false
 	}
 
-	window, err := time.ParseDuration(windowStr)
-	if err != nil {
-		// Handle "24h" etc.
-		switch windowStr {
-		case "15m":
-			window = 15 * time.Minute
-		case "1h":
-			window = time.Hour
-		case "24h":
-			window = 24 * time.Hour
-		default:
-			return nil, false
-		}
-	}
-
-	interval, err := time.ParseDuration(intervalStr)
-	if err != nil {
-		return nil, false
-	}
+	// Both are keys of the table above, which are valid durations.
+	window, _ := time.ParseDuration(windowStr)
+	interval, _ := time.ParseDuration(intervalStr)
 
 	return &tsSubscription{
 		Mode:      "history",
@@ -138,13 +121,17 @@ func (s *AdminServer) handleTimeSeriesWS(w http.ResponseWriter, r *http.Request)
 		return
 	}
 
-	ctx := r.Context()
+	// The request context does not end when a hijacked connection does, so the
+	// reader below cancels ctx once the client is gone.
+	ctx, cancel := context.WithCancel(r.Context())
+	defer cancel()
 
 	// Channel for subscription updates from client messages.
 	var subMu sync.Mutex
 
 	// Read goroutine: listen for client subscription updates.
 	go func() {
+		defer cancel()
 		for {
 			_, data, err := conn.Read(ctx)
 			if err != nil {
@@ -164,62 +151,47 @@ func (s *AdminServer) handleTimeSeriesWS(w http.ResponseWriter, r *http.Request)
 		}
 	}()
 
-	// Send initial snapshot. Hold subMu while reading the subscription
-	// pointer: the read goroutine started above can be concurrently
-	// rewriting *sub if a client races a subscription update against
-	// the initial push. Without the lock, the data race is real even
-	// though the loop's later ticker fires DO copy-under-lock. Pass a
-	// copy so we don't hold the lock across the network write.
-	subMu.Lock()
-	initialSub := *sub
-	subMu.Unlock()
-	if err := s.pushTimeSeries(ctx, conn, &initialSub, false); err != nil {
-		return
+	// The reader goroutine above can rewrite *sub at any time, so every use
+	// takes a copy under subMu, which is not held across the network write.
+	currentSub := func() tsSubscription {
+		subMu.Lock()
+		defer subMu.Unlock()
+		return *sub
 	}
-
-	// Ticker loop. Use initialSub (copied under subMu above) rather
-	// than dereferencing *sub here — the read goroutine spawned for
-	// client subscription updates can be concurrently rewriting *sub,
-	// so reading sub.PushEvery directly is a data race that the race
-	// detector flags. lastPush is seeded from the same initial copy
-	// so the comparison at the first tick is meaningful (otherwise
-	// lastPush is zero and the first tick fires a redundant
-	// ticker.Reset to the same interval).
-	ticker := time.NewTicker(initialSub.PushEvery)
+	interval := currentSub().PushEvery
+	ticker := time.NewTicker(interval)
 	defer ticker.Stop()
 
 	// Keepalive ping — see handleQueryStreamWS for rationale.
-	pingTicker := time.NewTicker(30 * time.Second)
+	pingTicker := time.NewTicker(wsKeepalivePingInterval)
 	defer pingTicker.Stop()
 
-	lastPush := initialSub.PushEvery
-	for {
-		select {
-		case <-ctx.Done():
+	// The first push is a full snapshot. Later ones are, in live mode, only the
+	// last 2 buckets as a delta merge; history mode always sends the full
+	// aggregated snapshot.
+	for first := true; ; first = false {
+		cur := currentSub()
+		if cur.PushEvery != interval {
+			interval = cur.PushEvery
+			ticker.Reset(interval)
+		}
+		if err := s.pushTimeSeries(ctx, conn, &cur, !first && cur.Mode == "live"); err != nil {
 			return
-		case <-pingTicker.C:
-			pingCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
-			err := conn.Ping(pingCtx)
-			cancel()
-			if err != nil {
-				return
-			}
-		case <-ticker.C:
-			subMu.Lock()
-			currentSub := *sub
-			subMu.Unlock()
+		}
 
-			// Adjust ticker if push interval changed.
-			if currentSub.PushEvery != lastPush {
-				ticker.Reset(currentSub.PushEvery)
-				lastPush = currentSub.PushEvery
-			}
-
-			// Live mode: push only the last 2 buckets as a delta merge.
-			// History mode: full aggregated snapshot (unchanged).
-			delta := currentSub.Mode == "live"
-			if err := s.pushTimeSeries(ctx, conn, &currentSub, delta); err != nil {
+		for due := false; !due; {
+			select {
+			case <-ctx.Done():
 				return
+			case <-pingTicker.C:
+				pingCtx, cancel := context.WithTimeout(ctx, wsPingTimeout)
+				err := conn.Ping(pingCtx)
+				cancel()
+				if err != nil {
+					return
+				}
+			case <-ticker.C:
+				due = true
 			}
 		}
 	}
@@ -251,12 +223,5 @@ func (s *AdminServer) pushTimeSeries(ctx context.Context, conn *websocket.Conn, 
 		Buckets:  buckets,
 	}
 
-	data, err := json.Marshal(msg)
-	if err != nil {
-		return err
-	}
-
-	writeCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
-	defer cancel()
-	return conn.Write(writeCtx, websocket.MessageText, data)
+	return writeWSJSON(ctx, conn, msg)
 }

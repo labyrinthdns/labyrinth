@@ -1,7 +1,9 @@
 package config
 
 import (
+	"errors"
 	"fmt"
+	"io/fs"
 	"os"
 	"sort"
 	"strconv"
@@ -477,17 +479,30 @@ func Parse(data []byte) (*Config, error) {
 	return cfg, nil
 }
 
+// applyYAML fills cfg from the flat key map. Values that fail to parse are
+// skipped so the field keeps its default; Lint reports them.
+func applyYAML(cfg *Config, values map[string]string) {
+	applyYAMLReport(cfg, values, nil)
+}
+
 // Load loads configuration from file, environment, and defaults.
 func Load(path string) (*Config, error) {
 	cfg := defaultConfig()
 
-	// 1. Try config file
-	if data, err := os.ReadFile(path); err == nil {
+	// 1. Try config file. A missing file means "run on defaults + env"
+	// (container / zero-config use). Any other read error — permission
+	// denied, path is a directory — must fail: silently starting with
+	// defaults would bind :53 with none of the operator's restrictions.
+	data, err := os.ReadFile(path)
+	switch {
+	case err == nil:
 		fileCfg, err := Parse(data)
 		if err != nil {
 			return nil, err
 		}
 		cfg = fileCfg
+	case !errors.Is(err, fs.ErrNotExist):
+		return nil, fmt.Errorf("read config %s: %w", path, err)
 	}
 
 	// 2. Override with environment variables
@@ -501,7 +516,13 @@ func Load(path string) (*Config, error) {
 	return cfg, nil
 }
 
-func applyYAML(cfg *Config, values map[string]string) {
+func applyYAMLReport(cfg *Config, values map[string]string, report func(key, value, want string)) {
+	bad := func(keys []string, v, want string) {
+		// An empty value is a section header or an explicitly unset key.
+		if report != nil && strings.TrimSpace(v) != "" {
+			report(keys[0], v, want)
+		}
+	}
 	setString := func(dst *string, keys ...string) {
 		if v, ok := firstConfigValue(values, keys...); ok {
 			*dst = v
@@ -509,6 +530,9 @@ func applyYAML(cfg *Config, values map[string]string) {
 	}
 	setBool := func(dst *bool, keys ...string) {
 		if v, ok := firstConfigValue(values, keys...); ok {
+			if !isBoolLiteral(v) {
+				bad(keys, v, "boolean (true/false)")
+			}
 			*dst = parseBool(v)
 		}
 	}
@@ -516,6 +540,8 @@ func applyYAML(cfg *Config, values map[string]string) {
 		if v, ok := firstConfigValue(values, keys...); ok {
 			if n, err := strconv.Atoi(v); err == nil {
 				*dst = n
+			} else {
+				bad(keys, v, "integer")
 			}
 		}
 	}
@@ -523,6 +549,8 @@ func applyYAML(cfg *Config, values map[string]string) {
 		if v, ok := firstConfigValue(values, keys...); ok {
 			if n, err := strconv.ParseUint(v, 10, 32); err == nil {
 				*dst = uint32(n)
+			} else {
+				bad(keys, v, "unsigned 32-bit integer")
 			}
 		}
 	}
@@ -530,6 +558,8 @@ func applyYAML(cfg *Config, values map[string]string) {
 		if v, ok := firstConfigValue(values, keys...); ok {
 			if n, err := strconv.ParseFloat(v, 64); err == nil {
 				*dst = n
+			} else {
+				bad(keys, v, "number")
 			}
 		}
 	}
@@ -537,6 +567,8 @@ func applyYAML(cfg *Config, values map[string]string) {
 		if v, ok := firstConfigValue(values, keys...); ok {
 			if d, err := time.ParseDuration(v); err == nil {
 				*dst = d
+			} else {
+				bad(keys, v, "duration (e.g. 5s, 2m)")
 			}
 		}
 	}
@@ -1121,9 +1153,9 @@ func validate(cfg *Config) error {
 	if cfg.Security.RateLimit.Enabled && cfg.Security.RateLimit.Rate <= 0 {
 		return fmt.Errorf("security.rate_limit.rate must be > 0")
 	}
-	if cfg.Server.DoTEnabled {
+	if cfg.Server.DoTEnabled && !(cfg.Web.Enabled && cfg.Web.AutoTLS) {
 		if cfg.Server.TLSCertFile == "" || cfg.Server.TLSKeyFile == "" {
-			return fmt.Errorf("server.dot_enabled=true requires server.tls_cert_file and server.tls_key_file")
+			return fmt.Errorf("server.dot_enabled=true requires server.tls_cert_file and server.tls_key_file (or web.auto_tls)")
 		}
 	}
 	if cfg.Web.AutoTLS {
@@ -1142,11 +1174,10 @@ func validate(cfg *Config) error {
 		if !cfg.Web.Enabled {
 			return fmt.Errorf("web.doh3_enabled=true requires web.enabled=true")
 		}
+		// Cert/key presence for manual TLS is already enforced by the
+		// tls_enabled check above.
 		if !cfg.Web.TLSEnabled {
 			return fmt.Errorf("web.doh3_enabled=true requires web.tls_enabled=true")
-		}
-		if !cfg.Web.AutoTLS && (cfg.Web.TLSCertFile == "" || cfg.Web.TLSKeyFile == "") {
-			return fmt.Errorf("web.doh3_enabled=true requires cert/key files or web.auto_tls")
 		}
 	}
 	if cfg.Web.AlertErrorThreshold <= 0 {
