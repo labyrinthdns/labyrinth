@@ -2,6 +2,7 @@ package dnssec
 
 import (
 	"errors"
+	"slices"
 	"testing"
 
 	"github.com/labyrinthdns/labyrinth/dns"
@@ -178,8 +179,8 @@ func TestVerifyNSEC3Denial5155_OptOutCoveredNCIsNotProof(t *testing.T) {
 
 	denied, err := VerifyNSEC3Denial5155("nonexist.example.com", dns.TypeA,
 		dns.RCodeNXDomain, records)
-	if !errors.Is(err, errNSEC3OptOutNameError) {
-		t.Fatalf("expected errNSEC3OptOutNameError, got denied=%v err=%v", denied, err)
+	if !errors.Is(err, errNSEC3OptOut) {
+		t.Fatalf("expected errNSEC3OptOut, got denied=%v err=%v", denied, err)
 	}
 	if denied {
 		t.Error("opt-out NC-cover must invalidate Secure NXDOMAIN proof (RFC 5155 §6)")
@@ -379,5 +380,48 @@ func TestVerifyDSDenial_NoParentKeysRejected(t *testing.T) {
 	ok := ti.v.verifyDSDenial("child.", ".", nil, authority)
 	if ok {
 		t.Error("verifyDSDenial without parent keys must refuse the denial")
+	}
+}
+
+// RFC 5155 §9.2: NODATA whose next-closer name is only covered by an opt-out
+// NSEC3 is Insecure, unless the wildcard at the closest encloser proves it.
+func TestVerifyNSEC3Denial5155_OptOutNODATA(t *testing.T) {
+	hash := func(name string) []byte {
+		h, err := ComputeNSEC3Hash(name, 1, 0, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return h
+	}
+	match := func(name string, types ...uint16) NSEC3RecordWithOwner {
+		h := hash(name)
+		next := slices.Clone(h)
+		next[len(next)-1]++
+		return NSEC3RecordWithOwner{OwnerHash: h, NSEC3Record: dns.NSEC3Record{HashAlgorithm: 1, NextHash: next, TypeBitMaps: types}}
+	}
+	cover := func(name string, flags uint8) NSEC3RecordWithOwner {
+		h := hash(name)
+		owner, next := slices.Clone(h), slices.Clone(h)
+		owner[len(owner)-1]--
+		next[len(next)-1]++
+		return NSEC3RecordWithOwner{OwnerHash: owner, NSEC3Record: dns.NSEC3Record{HashAlgorithm: 1, Flags: flags, NextHash: next}}
+	}
+	apex := match("v4.test.", dns.TypeNS, dns.TypeSOA)
+	for name, tc := range map[string]struct {
+		records []NSEC3RecordWithOwner
+		denied  bool
+		err     error
+	}{
+		"opt-out cover (live: dfn.nl)": {[]NSEC3RecordWithOwner{apex, cover("sub.v4.test.", 1)}, false, errNSEC3OptOut},
+		"opt-out, wildcard denied too": {[]NSEC3RecordWithOwner{apex, cover("sub.v4.test.", 1), cover("*.v4.test.", 0)}, false, errNSEC3OptOut},
+		"opt-out, wildcard lacks type": {[]NSEC3RecordWithOwner{apex, cover("sub.v4.test.", 1), match("*.v4.test.", dns.TypeA)}, true, nil},
+		"opt-out, wildcard has type":   {[]NSEC3RecordWithOwner{apex, cover("sub.v4.test.", 1), match("*.v4.test.", dns.TypeAAAA)}, false, errNSEC3OptOut},
+		"no opt-out":                   {[]NSEC3RecordWithOwner{apex, cover("sub.v4.test.", 0)}, false, nil},
+		"no closest encloser":          {[]NSEC3RecordWithOwner{cover("sub.v4.test.", 1)}, false, nil},
+	} {
+		denied, err := VerifyNSEC3Denial5155("host.sub.v4.test.", dns.TypeAAAA, dns.RCodeNoError, tc.records)
+		if denied != tc.denied || !errors.Is(err, tc.err) {
+			t.Errorf("%s: %v %v, want %v %v", name, denied, err, tc.denied, tc.err)
+		}
 	}
 }

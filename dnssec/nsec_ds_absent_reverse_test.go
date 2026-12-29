@@ -52,13 +52,18 @@ func TestVerifyNSECDenialDSAbsent_CoveredIntermediate_NOERROR(t *testing.T) {
 	if !ok {
 		t.Fatal("covering NSEC must prove DS absent for intermediate reverse label")
 	}
-	// Generic path requires NXDOMAIN for covering proofs.
+	// The next name is below 222.154, so that is an empty non-terminal and the
+	// generic path proves its NODATA too (8.8.8.8 answers with AD).
 	denied, err := VerifyNSECDenial("222.154.in-addr.arpa.", dns.TypeDS, dns.RCodeNoError, records)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if denied {
-		t.Fatal("VerifyNSECDenial must not accept covering proof under NOERROR")
+	if !denied {
+		t.Fatal("empty non-terminal NODATA not proven")
+	}
+	// Any other covered name gets NXDOMAIN; NOERROR for it proves nothing.
+	if denied, _ := VerifyNSECDenial("40.221.154.in-addr.arpa.", dns.TypeDS, dns.RCodeNoError, records); denied {
+		t.Fatal("covering NSEC accepted as NODATA for a nonexistent name")
 	}
 }
 

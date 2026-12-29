@@ -153,6 +153,9 @@ secondary_zones:
 		if bl == nil {
 			t.Error("blocklist enabled but not built")
 		}
+		if v := res.DNSSECValidator(); v == nil || v.NTAStore() == nil {
+			t.Error("DNSSEC validation not set up before the servers start")
+		}
 		go func() {
 			defer func() { stop <- syscall.SIGTERM }()
 			c.Store("old.test", dns.TypeA, dns.ClassIN, []dns.ResourceRecord{
@@ -164,12 +167,6 @@ secondary_zones:
 			}
 			if m.Snapshot().StaleWhileRefreshTriggers != 1 {
 				t.Error("serving a stale entry did not refresh it")
-			}
-			for deadline := time.Now().Add(20 * time.Second); res.DNSSECValidator() == nil; time.Sleep(5 * time.Millisecond) {
-				if time.Now().After(deadline) {
-					t.Error("DNSSEC never enabled")
-					return
-				}
 			}
 			time.Sleep(200 * time.Millisecond) // a few cleanup ticks with the validator up
 		}()

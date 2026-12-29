@@ -1,5 +1,6 @@
-# Stage 1: Build React frontend
-FROM node:22-alpine AS webui
+# Stage 1: Build React frontend. Its output is the same for every platform, and
+# npm ci can hang under arm64 emulation.
+FROM --platform=$BUILDPLATFORM node:22-alpine AS webui
 WORKDIR /src/web/ui
 # Install dependencies first (layer caching)
 COPY web/ui/package.json web/ui/package-lock.json ./

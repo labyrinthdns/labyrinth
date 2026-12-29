@@ -28,6 +28,23 @@ type signedRoot struct {
 	keyRData []byte
 	key      *dns.DNSKEYRecord
 	ds       dns.DSRecord
+	zone     string // signer name, "" for the root
+}
+
+// as returns the same key signing in the name of zone.
+func (s *signedRoot) as(zone string) *signedRoot {
+	z := *s
+	z.zone = zone
+	return &z
+}
+
+// dsRRset is zone's DS RRset with its signature by s.
+func (s *signedRoot) dsRRset(zone string) []dns.ResourceRecord {
+	digest := sha256.Sum256(append(fixtureNameWire(zone), s.keyRData...))
+	rd := append(binary.BigEndian.AppendUint16(nil, s.key.KeyTag()), dns.AlgED25519, dns.DigestSHA256)
+	rd = append(rd, digest[:]...)
+	ds := dns.ResourceRecord{Name: zone, Type: dns.TypeDS, Class: dns.ClassIN, TTL: 3600, RDLength: uint16(len(rd)), RData: rd}
+	return []dns.ResourceRecord{ds, s.sign(ds)}
 }
 
 func newSignedRoot(t *testing.T) *signedRoot {
@@ -100,7 +117,7 @@ func (s *signedRoot) signWith(rrset []dns.ResourceRecord, inception, expiration 
 	binary.BigEndian.PutUint32(fixed[8:12], expiration)
 	binary.BigEndian.PutUint32(fixed[12:16], inception)
 	binary.BigEndian.PutUint16(fixed[16:18], s.key.KeyTag())
-	header := append(append([]byte(nil), fixed...), 0x00) // signer "."
+	header := append(append([]byte(nil), fixed...), fixtureNameWire(s.zone)...)
 
 	rdatas := make([][]byte, 0, len(rrset))
 	for _, rr := range rrset {
@@ -135,7 +152,11 @@ func (s *signedRoot) expiredSig(rrset ...dns.ResourceRecord) dns.ResourceRecord 
 }
 
 func (s *signedRoot) dnskeyRRset() []dns.ResourceRecord {
-	k := dns.ResourceRecord{Name: ".", Type: dns.TypeDNSKEY, Class: dns.ClassIN, TTL: 3600, RDLength: uint16(len(s.keyRData)), RData: s.keyRData}
+	owner := "."
+	if s.zone != "" {
+		owner = s.zone
+	}
+	k := dns.ResourceRecord{Name: owner, Type: dns.TypeDNSKEY, Class: dns.ClassIN, TTL: 3600, RDLength: uint16(len(s.keyRData)), RData: s.keyRData}
 	return []dns.ResourceRecord{k, s.sign(k)}
 }
 
