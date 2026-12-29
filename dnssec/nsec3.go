@@ -14,14 +14,11 @@ var (
 	errUnsupportedHashAlg = errors.New("dnssec: unsupported NSEC3 hash algorithm")
 	errTooManyIterations  = errors.New("dnssec: NSEC3 iterations exceed maximum (100)")
 	errNoNSEC3Records     = errors.New("dnssec: no NSEC3 records provided")
-	// errNSEC3OptOutNameError means the NXDOMAIN closest-encloser proof's
-	// next-closer cover has the opt-out flag. RFC 5155 §6: that cannot
-	// authenticate a Secure (AD=1) name error — the NC name may exist as
-	// an unsigned delegation — but it is also not a forgery. Callers must
-	// treat the response as Insecure NXDOMAIN (AD=0), not Bogus/SERVFAIL.
-	// This is the shape .com/.net emit for nonexistent names under the
-	// TLD (e.g. eklenti.bothavuzu.com).
-	errNSEC3OptOutNameError = errors.New("dnssec: NSEC3 NXDOMAIN next-closer covered by opt-out")
+	// errNSEC3OptOut means the closest-encloser proof is authentic but its
+	// next-closer name is only covered by an opt-out NSEC3, so an unsigned
+	// delegation may exist there. The denial is neither Secure nor forged:
+	// callers return Insecure (AD=0), not Bogus (RFC 5155 §9.2).
+	errNSEC3OptOut = errors.New("dnssec: NSEC3 next-closer covered by opt-out")
 )
 
 // MaxNSEC3Iterations is the hard ceiling on the NSEC3 iteration count this
@@ -475,9 +472,9 @@ func ancestorsOf(name string) []string {
 //
 // Opt-out semantics (RFC 5155 §6): if the next-closer-covering NSEC3 has the
 // opt-out flag set, the next closer name could be an unsigned delegation,
-// and the NXDOMAIN proof is therefore inconclusive (return false). A caller
-// receiving false here treats the response as Bogus (signed denial without a
-// verifiable proof) rather than Secure NXDOMAIN.
+// and the proof is therefore inconclusive (errNSEC3OptOut), for NXDOMAIN as well
+// as for a NODATA that no wildcard proves. The caller treats that response as
+// Insecure; plain false means Bogus (signed denial without a verifiable proof).
 //
 // Without this strict layering, a forged single covering NSEC3 over H(qname)
 // can fake NXDOMAIN for any name whose true closest-encloser differs from
@@ -582,9 +579,9 @@ func VerifyNSEC3Denial5155(qname string, qtype uint16, rcode uint8, records []NS
 	// delegation. Surface a dedicated error so the validator can return
 	// Insecure (AD=0 NXDOMAIN) instead of falling through to Bogus and
 	// SERVFAIL-ing every nonexistent name under opt-out TLDs (.com/.net).
-	// NODATA still accepts the cover: "type absent" is a weaker claim.
+	// NODATA gets the same verdict below, unless a wildcard proves it.
 	if rcode == dns.RCodeNXDomain && nsec3OptOut(&ncRec.NSEC3Record) {
-		return false, errNSEC3OptOutNameError
+		return false, errNSEC3OptOut
 	}
 
 	// Verify wildcard at CE.
@@ -610,6 +607,13 @@ func VerifyNSEC3Denial5155(qname string, qtype uint16, rcode uint8, records []NS
 		if !HasType(&wcMatch.NSEC3Record, qtype) && !HasType(&wcMatch.NSEC3Record, dns.TypeCNAME) {
 			return true, nil
 		}
+	}
+	// RFC 5155 §9.2: under opt-out the name may be an unsigned delegation, so
+	// this NODATA is Insecure. Unbound does the same. Live: AAAA of
+	// host-76.mdb1-a.v4.dfn.nl, with neither a match for the name nor any
+	// record about the wildcard.
+	if nsec3OptOut(&ncRec.NSEC3Record) {
+		return false, errNSEC3OptOut
 	}
 	// Or: wildcard does not exist (covered). This applies when the
 	// authoritative is asserting NODATA via a synthesised wildcard that

@@ -20,7 +20,7 @@ type NSECRecordWithOwner struct {
 // VerifyNSECDenial verifies an NSEC denial proof for a NODATA or NXDOMAIN
 // response. Returns true if the records authenticate the negative answer.
 //
-// Three forms are accepted (four counting the NOERROR wildcard path):
+// Three forms are accepted (five counting the NOERROR wildcard and empty non-terminal paths):
 //
 //  1. NODATA (RFC 4035 §5.4) — an NSEC at owner == qname whose type bitmap
 //     does not include qtype or CNAME. A delegation-style NSEC (NS bit set
@@ -31,6 +31,9 @@ type NSECRecordWithOwner struct {
 //     `*.closest_encloser` whose bitmap omits qtype/CNAME. Used by zones
 //     that publish a real `*.zone` NSEC (Mailjet mjt.lu) rather than
 //     synthesizing answers for every label.
+//
+//     1c. Empty non-terminal (NOERROR) — covering NSEC whose next name is
+//     below qname.
 //
 //  2. NXDOMAIN — covering NSEC for qname plus covering NSEC for the wildcard
 //     `*.closest_encloser` derived from the qname-covering NSEC. This is the
@@ -85,7 +88,7 @@ func VerifyNSECDenial(qname string, qtype uint16, rcode uint8, records []NSECRec
 	// Live false-Bogus: Mailjet mjt.lu (`*.mjt.lu` → `_dmarc.mjt.lu` A TXT)
 	// for NS queries at random labels (0lhxn / xrnsr) → SERVFAIL → fallback.
 	if rcode == dns.RCodeNoError {
-		if verifyNSECWildcardNODATA(qname, qtype, records) {
+		if verifyNSECEmptyNonTerminal(qname, records) || verifyNSECWildcardNODATA(qname, qtype, records) {
 			return true, nil
 		}
 		return false, nil
@@ -216,6 +219,26 @@ func VerifyNSECDenialDSAbsent(qname string, records []NSECRecordWithOwner) (bool
 		}
 	}
 	return false, nil
+}
+
+// verifyNSECEmptyNonTerminal reports whether records prove that qname exists
+// without any records of its own: an NSEC covers it and the next name is below
+// it (RFC 4592 §2.2.2). No type can be present, so the query type is irrelevant.
+// Live false-Bogus: datadiri.id, proven by datadikdasmen.id NSEC dua.datadiri.id.
+func verifyNSECEmptyNonTerminal(qname string, records []NSECRecordWithOwner) bool {
+	for _, n := range records {
+		owner, next := canonicalName(n.OwnerName), canonicalName(n.NextDomainName)
+		if !strings.HasSuffix(next, "."+qname) || !nsecCoversName(owner, next, qname) {
+			continue
+		}
+		// Below a DNAME or a delegation the NSEC says nothing about qname.
+		if strings.HasSuffix(qname, "."+owner) && (nsecHasType(&n.NSECRecord, dns.TypeDNAME) ||
+			nsecHasType(&n.NSECRecord, dns.TypeNS) && !nsecHasType(&n.NSECRecord, dns.TypeSOA)) {
+			continue
+		}
+		return true
+	}
+	return false
 }
 
 // verifyNSECWildcardNODATA reports whether records prove NOERROR NODATA via

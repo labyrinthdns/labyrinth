@@ -2760,11 +2760,11 @@ func (v *Validator) validateDenialResponseN(response *dns.Message, qname string,
 	if len(verifiedNSEC3s) > 0 {
 		denied, err := VerifyNSEC3Denial5155(qname, qtype, response.Header.RCODE(), verifiedNSEC3s, nsec3B)
 		if err != nil {
-			if errors.Is(err, errNSEC3OptOutNameError) {
+			if errors.Is(err, errNSEC3OptOut) {
 				// Authenticated closest-encloser + opt-out next-closer
 				// cover: cannot set AD, but the denial is not forged.
-				// Match Unbound/BIND/1.1.1.1 — NXDOMAIN with AD=0.
-				v.logger.Debug("NSEC3 NXDOMAIN under opt-out span — insecure name error",
+				// Match Unbound/BIND/1.1.1.1 — the answer with AD=0.
+				v.logger.Debug("NSEC3 denial under opt-out span — insecure",
 					"qname", qname)
 				return Insecure
 			}
