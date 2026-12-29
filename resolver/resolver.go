@@ -138,8 +138,8 @@ type Resolver struct {
 	logger      *slog.Logger
 	ready       atomic.Bool
 	inflight    *inflight
-	// dnssecValidator is set lazily by EnableDNSSEC from a startup
-	// goroutine that runs in parallel with the DNS server's request
+	// dnssecValidator is set by EnableDNSSEC, at startup before the DNS
+	// servers run, but nothing stops a later call from racing the request
 	// handlers. A plain *dnssec.Validator publish would be a data race
 	// on every query path that does `r.dnssecValidator != nil` followed
 	// by `r.dnssecValidator.X()` — the two reads could observe a torn
@@ -190,6 +190,10 @@ type Resolver struct {
 	// servers, so a zone that is really broken does not cost the retries on
 	// every query (see retryBogus).
 	bogusRetries *failureCache
+	// chainSources remembers which server last answered a DS or DNSKEY query,
+	// so that a retry can ask another one (see retryBogus).
+	chainSources   map[chainQuery]string
+	chainSourcesMu sync.Mutex
 	// errorReporter drives RFC 9567 outbound error reporting, or is nil
 	// when the operator has not opted in (the default). Behind an
 	// atomic.Pointer because SetErrorReporting is reachable from the
@@ -360,7 +364,8 @@ func (r *Resolver) StartRootRefresh(ctx context.Context, interval time.Duration)
 }
 
 // EnableDNSSEC creates the DNSSEC validator, allowing the resolver to
-// validate signed responses. Call this after PrimeRootHints.
+// validate signed responses. Call this before the resolver serves queries:
+// what it resolves earlier is cached unvalidated.
 func (r *Resolver) EnableDNSSEC(logger *slog.Logger) {
 	v := dnssec.NewValidator(r, logger)
 	v.SetOperatorZones(func(name string) bool {
@@ -475,6 +480,9 @@ func (r *Resolver) queryDNSSEC(name string, qtype uint16, qclass uint16, avoid m
 	)
 	if err != nil {
 		return nil, err
+	}
+	if ip := visited.lastServers[1]; ip != "" {
+		r.noteChainSource(chainQuery{normalized, qtype}, ip)
 	}
 
 	// Cache positive answers so repeated chain walks reuse them.
@@ -736,14 +744,75 @@ const (
 	bogusRetryPause = 60 * time.Second
 )
 
-// avoidingQuerier fetches DNSSEC records without asking certain servers.
+// maxChainSources bounds Resolver.chainSources.
+const maxChainSources = 10_000
+
+// chainQuery identifies a DS or DNSKEY query.
+type chainQuery struct {
+	name  string
+	qtype uint16
+}
+
+func newChainQuery(name string, qtype uint16) chainQuery {
+	return chainQuery{strings.ToLower(strings.TrimSuffix(name, ".")), qtype}
+}
+
+func (r *Resolver) noteChainSource(q chainQuery, ip string) {
+	r.chainSourcesMu.Lock()
+	defer r.chainSourcesMu.Unlock()
+	if r.chainSources == nil || len(r.chainSources) >= maxChainSources {
+		r.chainSources = make(map[chainQuery]string)
+	}
+	r.chainSources[q] = ip
+}
+
+func (r *Resolver) chainSource(q chainQuery) string {
+	r.chainSourcesMu.Lock()
+	defer r.chainSourcesMu.Unlock()
+	return r.chainSources[q]
+}
+
+// isRootServer reports whether ip is one of the configured root servers.
+func (r *Resolver) isRootServer(ip string) bool {
+	return slices.ContainsFunc(r.rootServers, func(ns NameServer) bool { return ip == ns.IPv4 || ip == ns.IPv6 })
+}
+
+// avoidingQuerier fetches the DNSSEC records for one retry. It asks none of the
+// servers in avoid and, for each query, none that answered the same query in an
+// earlier attempt: the bad link may be a DS or DNSKEY from a server that had no
+// part in the answer itself (live: two of the seven .tm servers send expired
+// NSEC3 signatures, and being the fastest they were asked again every time).
 type avoidingQuerier struct {
 	r     *Resolver
 	avoid map[string]struct{}
+	tried map[chainQuery]map[string]struct{} // shared by the attempts, which run one after another
+
+	mu   sync.Mutex
+	seen map[chainQuery]bool // queries already made in this attempt
 }
 
-func (q avoidingQuerier) QueryDNSSEC(name string, qtype, qclass uint16) (*dns.Message, error) {
-	return q.r.queryDNSSEC(name, qtype, qclass, q.avoid)
+func (q *avoidingQuerier) QueryDNSSEC(name string, qtype, qclass uint16) (*dns.Message, error) {
+	key := newChainQuery(name, qtype)
+	q.mu.Lock()
+	if !q.seen[key] {
+		q.seen[key] = true
+		if ip := q.r.chainSource(key); ip != "" && !q.r.isRootServer(ip) {
+			if q.tried[key] == nil {
+				q.tried[key] = make(map[string]struct{})
+			}
+			q.tried[key][ip] = struct{}{}
+		}
+	}
+	avoid := maps.Clone(q.avoid)
+	maps.Copy(avoid, q.tried[key])
+	q.mu.Unlock()
+
+	resp, err := q.r.queryDNSSEC(name, qtype, qclass, avoid)
+	if len(avoid) > len(q.avoid) && (err != nil || resp.Header.RCODE() == dns.RCodeServFail) {
+		// Nobody else has it: a server asked before is better than none.
+		return q.r.queryDNSSEC(name, qtype, qclass, q.avoid)
+	}
+	return resp, err
 }
 
 // retryBogus asks again, from the root, after a Bogus answer. One stale or
@@ -751,7 +820,8 @@ func (q avoidingQuerier) QueryDNSSEC(name string, qtype, qclass uint16) (*dns.Me
 // fine (live: one of the six 9.in-addr.arpa servers delegates 9.9.9.in-addr.arpa
 // to servers with signatures that expired weeks ago), so the server that gave
 // the answer and the one that referred to it are left out, for the answer as
-// well as for the keys. Unbound does the same (val-max-restart). The full
+// well as for the keys, and so are earlier sources of the same key (see
+// avoidingQuerier). Unbound does the same (val-max-restart). The full
 // validation applies to every attempt; if none does better, bogus stands.
 func (r *Resolver) retryBogus(name string, qtype, qclass uint16, clientECS *dns.ECSOption, visited *visitedSet, bogus *ResolveResult) *ResolveResult {
 	main := r.dnssecValidator.Load()
@@ -759,11 +829,13 @@ func (r *Resolver) retryBogus(name string, qtype, qclass uint16, clientECS *dns.
 		return bogus
 	}
 	avoid := make(map[string]struct{}, 2*(maxBogusRetries+1))
+	tried := make(map[chainQuery]map[string]struct{})
+	relaxed := false
 	for attempt := 0; attempt < maxBogusRetries; attempt++ {
 		for _, ip := range visited.lastServers {
 			// Every attempt starts at the roots; without them even their own
 			// names could not be resolved.
-			if !slices.ContainsFunc(r.rootServers, func(ns NameServer) bool { return ip == ns.IPv4 || ip == ns.IPv6 }) {
+			if !r.isRootServer(ip) {
 				avoid[ip] = struct{}{}
 			}
 		}
@@ -773,11 +845,22 @@ func (r *Resolver) retryBogus(name string, qtype, qclass uint16, clientECS *dns.
 		for ip := range avoid {
 			visited.MarkFailedIP(ip)
 		}
-		visited.validator = main.ForRetry(avoidingQuerier{r, maps.Clone(avoid)})
+		visited.validator = main.ForRetry(&avoidingQuerier{r: r, avoid: maps.Clone(avoid), tried: tried, seen: make(map[chainQuery]bool)})
 		result, err := r.resolveIterativeFromInner(name, qtype, qclass, 0, visited,
 			toNameServerList(r.rootServers), "", false, clientECS)
 		if err != nil || result.RCODE == dns.RCodeServFail && result.DNSSECStatus != "bogus" {
-			break // no other server left to ask
+			// No other server left to ask. Where the fault is in the chain, the
+			// servers of the name itself may all be fine (live: yandex.tm has
+			// two), so ask them once more, avoiding only the bad DS and DNSKEY
+			// sources.
+			if relaxed {
+				break
+			}
+			relaxed = true
+			clear(avoid)
+			visited = newVisitedSetWithBudget(visited.budget)
+			attempt--
+			continue
 		}
 		if result.DNSSECStatus != "bogus" {
 			main.ForgetKeys(name)
